@@ -22,6 +22,10 @@ ELSEWHERE = {MEANING + "/model.onnx": _HF + "onnx/model_quantized.onnx",
              MEANING + "/tokenizer.json": _HF + "tokenizer.json"}
 
 
+def missing(home: Path = HOME) -> bool:
+    return any(not (home / name.removesuffix(".tar.bz2")).exists() for name in FILES)
+
+
 def ensure(home: Path = HOME) -> Path:
     home.mkdir(parents=True, exist_ok=True)
     for name, want in FILES.items():

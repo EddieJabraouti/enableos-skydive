@@ -18,7 +18,7 @@ import comtypes
 import comtypes.client
 from rapidfuzz import fuzz
 
-from . import win32
+from . import watch, win32
 from .catalog import squash, words
 
 comtypes.client.GetModule("UIAutomationCore.dll")
@@ -35,6 +35,8 @@ STOPWORDS = set("the a an my this that it to in on of for and then with please c
                 "hit button link tab icon menu item".split())
 _local = threading.local()
 _awake: set[int] = set()
+own_bars: set[int] = set()       # blanked out of our captures
+own_ghosts: set[int] = set()     # they sit on the very thing we want to read, so lift them out instead
 
 
 def _uia():
@@ -59,6 +61,8 @@ class Element:
     rect: tuple[int, int, int, int]
     ref: object = None
     state: str = ""         # what a glance would tell you: focused, checked, current value...
+    key: tuple = ()         # the identity Windows gives a control
+    id: int = -1            # keeps its number for as long as the window stays in front
 
     def line(self) -> str:
         return f'{self.kind} "{self.name}"' + (f" ({self.state})" if self.state else "")
@@ -76,21 +80,72 @@ class Snapshot:
     locked: bool = False    # runs as administrator, so Windows ignores us
     hwnd: int = 0
     rect: tuple = ()
+    epoch: int = 0          # numbers from different epochs do not match
+    mark: int = 0           # watch.count when this was read
+
+    def __post_init__(self):
+        for i, e in enumerate(self.elements):
+            if e.id < 0:
+                e.id = i
+
+    def by_id(self, id: int) -> Element | None:
+        return next((e for e in self.elements if e.id == id), None)
+
+    def _shown(self, x: int | str) -> str:
+        return f"[{self.elements[x].id}] {self.elements[x].line()}" if isinstance(x, int) else f"  {x}"
+
+    def update(self, before: "Snapshot", said: str = "") -> str | None:
+        """Only what differs from `before`, which the model still has. None when a full screen is better."""
+        if before.epoch != self.epoch or before.hwnd != self.hwnd or self.locked != before.locked:
+            return None
+        old, new = {before._shown(x) for x in before.body}, {self._shown(x) for x in self.body}
+        old_ids, new_ids = {e.id for e in before.elements}, {e.id for e in self.elements}
+        lines, where, last = [], "at the top", None
+        for x in self.body:
+            row = self._shown(x)
+            if row not in old:
+                if isinstance(x, int) and self.elements[x].id in old_ids:
+                    lines.append(f"now {row}")
+                    last = None
+                else:
+                    if last is None:
+                        lines.append(f"new, {where}:")
+                    lines.append(row)
+                    last = row
+            else:
+                last = None
+            if isinstance(x, int):
+                where = f"after [{self.elements[x].id}]"
+        if gone := [f"[{i}]" for i in sorted(old_ids - new_ids)]:
+            lines.append("gone: " + " ".join(gone))
+        for x in before.body:
+            if isinstance(x, str) and before._shown(x) not in new:
+                lines.append(f"gone text: {x[:60]}")
+        if self.title != before.title:
+            lines.append(f"title: {self.title}")
+        if self.others != before.others:
+            lines.append("Other windows: " + "; ".join(self.others))
+        if not lines:
+            lines.append("nothing visible changed")
+        if likely := self.likely(said):
+            lines.append("Named by the user, probably: " + ", ".join(f"[{self.elements[i].id}]" for i in likely))
+        text = "\n".join(lines)
+        return text if len(text) < 0.4 * len(self.text()) else None
 
     def text(self, said: str = "", before: "Snapshot | None" = None) -> str:
         lines = [f"Active window: {self.title or 'desktop'}" + (f" ({self.exe})" if self.exe else "")]
         if before is not None:
             lines.append("Since your last step: " + self.changes(before))
         if likely := self.likely(said):
-            lines.append("Named by the user, probably: " + ", ".join(f"[{i}]" for i in likely))
+            lines.append("Named by the user, probably: " + ", ".join(f"[{self.elements[i].id}]" for i in likely))
         if self.ocr:
             lines.append("(this app hides its controls; these are words read off the screen, clickable by number)")
         body = self.body or range(len(self.elements))
-        lines += [f"[{x}] {self.elements[x].line()}" if isinstance(x, int) else f"  {x}" for x in body]
+        lines += [self._shown(x) for x in body]
         if self.locked:
             lines.append("(this app runs as administrator, so it cannot be controlled; tell the user)")
         elif not self.elements and self.exe:
-            lines.append("(nothing readable here; use look, then click_at)")
+            lines.append("(nothing readable here; use look if you have it, then click_at)")
         if self.cut:
             lines.append(f"({self.cut} more items not listed; scroll or look if you need them)")
         if self.others:
@@ -142,7 +197,9 @@ class Snapshot:
         return [i for rank, i in found if rank == found[0][0]][:4]
 
 
-def snapshot() -> Snapshot:
+def snapshot(read: bool = True) -> Snapshot:
+    """`read` allows reading words off the screen when the app reports nothing."""
+    mark = watch.count
     h = win32.foreground()
     snap = Snapshot()
     if h and not win32.is_mine(h):
@@ -162,27 +219,57 @@ def snapshot() -> Snapshot:
                 _read_controls(snap)
         except comtypes.COMError:
             pass    # the window closed or refuses automation
-        if sum(isinstance(x, str) or snap.elements[x].name.lower() not in CHROME for x in snap.body) < SPARSE:
+        if read and sum(isinstance(x, str) or snap.elements[x].name.lower() not in CHROME for x in snap.body) < SPARSE:
             _read_pixels(snap)
+    _number(snap)
+    snap.mark = mark
     return snap
+
+
+_numbers: dict = {}
+_epoch = [0, 0]         # current epoch, and the window it belongs to
+_numbering = threading.Lock()
+
+
+def _number(snap: Snapshot) -> None:
+    """Gives each control the number it had last time, so an update can refer to what the model already has."""
+    with _numbering:
+        if _epoch[1] != snap.hwnd or len(_numbers) > 3000:
+            _numbers.clear()
+            _epoch[:] = _epoch[0] + 1, snap.hwnd
+        used = set()
+        for e in snap.elements:
+            key = e.key or (e.name, e.rect)
+            while key in used:
+                key = (key, "again")
+            used.add(key)
+            e.id = _numbers.setdefault(key, len(_numbers))
+        snap.epoch = _epoch[0]
+
+
+def _unfocused(snap: Snapshot) -> list[str]:
+    return [x.replace(" (focused)", "").replace("(focused, ", "(") for x in snap.lines()]
 
 
 def settled(before: Snapshot, stop: threading.Event, patience: float = 0.7) -> Snapshot:
     """The screen once the last action shows up on it, so the model never has to guess a wait."""
     end = time.monotonic() + patience
+    stop.wait(0.03)
     while True:
-        stop.wait(0.12)
+        watch.wait_quiet()
         snap = snapshot()
-        if stop.is_set() or time.monotonic() > end or snap.hwnd != before.hwnd or snap.title != before.title \
-                or snap.lines() != before.lines():
+        # Focus moves the instant something is pressed; what the press does comes after.
+        if stop.is_set() or time.monotonic() >= end or snap.hwnd != before.hwnd or snap.title != before.title \
+                or _unfocused(snap) != _unfocused(before):
             return snap
+        watch.wait_change(snap.mark, 0.12)      # apps that signal are caught at once, others by looking again
 
 
 def _request(uia):
     if not hasattr(_local, "query"):
         req = uia.CreateCacheRequest()
         for p in (U.UIA_NamePropertyId, U.UIA_ControlTypePropertyId, U.UIA_BoundingRectanglePropertyId,
-                  U.UIA_IsEnabledPropertyId, U.UIA_HasKeyboardFocusPropertyId, U.UIA_IsPasswordPropertyId,
+                  U.UIA_RuntimeIdPropertyId, U.UIA_IsEnabledPropertyId, U.UIA_HasKeyboardFocusPropertyId, U.UIA_IsPasswordPropertyId,
                   U.UIA_ValueValuePropertyId, U.UIA_ToggleToggleStatePropertyId,
                   U.UIA_SelectionItemIsSelectedPropertyId, U.UIA_ExpandCollapseExpandCollapseStatePropertyId):
             req.AddProperty(p)
@@ -245,13 +332,40 @@ def _read_controls(snap: Snapshot) -> None:
             snap.cut += 1
         else:
             snap.body.append(len(snap.elements))
-            snap.elements.append(Element(kind, name[:100], rect, el, _state(el, kind, name)))
+            snap.elements.append(Element(kind, name[:100], rect, el, _state(el, kind, name),
+                                         tuple(el.GetCachedPropertyValue(U.UIA_RuntimeIdPropertyId) or ())))
     snap.cut += max(0, found.Length - 1500)
     # A button's own label arrives again as text inside it: drop the echo.
     echo = {at for at, name, (l, t, r, b) in texts if any(
         name in e.name and e.rect[0] <= l and e.rect[1] <= t and e.rect[2] >= r and e.rect[3] >= b
         for e in snap.elements)}
     snap.body = [x for at, x in enumerate(snap.body) if at not in echo]
+
+
+def grab(m, area: dict) -> tuple[tuple[int, int], bytes]:
+    """The pixels of `area` as BGRA, without EnableOS itself in them."""
+    u = win32.user32
+    ghosts = [wintypes.HWND(h) for h in own_ghosts if u.IsWindowVisible(h)]
+    for h in ghosts:
+        u.SetWindowDisplayAffinity(h, 0x11)
+    if ghosts:
+        time.sleep(0.035)       # the desktop needs a frame or two to redraw without them
+    try:
+        raw = m.grab(area)
+    finally:
+        for h in ghosts:
+            u.SetWindowDisplayAffinity(h, 0)
+    width, height = raw.size
+    pixels = bytearray(raw.bgra)
+    for h in own_bars:
+        r = wintypes.RECT()
+        if not u.IsWindowVisible(h) or not u.GetWindowRect(wintypes.HWND(h), ctypes.byref(r)):
+            continue
+        l, right = max(0, r.left - area["left"]), min(width, r.right - area["left"])
+        if right > l:
+            for y in range(max(0, r.top - area["top"]), min(height, r.bottom - area["top"])):
+                pixels[(y * width + l) * 4:(y * width + right) * 4] = bytes((right - l) * 4)
+    return (width, height), bytes(pixels)
 
 
 def _read_pixels(snap: Snapshot) -> None:
@@ -264,13 +378,27 @@ def _read_pixels(snap: Snapshot) -> None:
         r, b = min(snap.rect[2], v["left"] + v["width"]), min(snap.rect[3], v["top"] + v["height"])
         if r - l < 40 or b - t < 40:
             return
-        raw = m.grab({"left": l, "top": t, "width": r - l, "height": b - t})
-    found = ocr.read(raw, l, t)
+        size, pixels = grab(m, {"left": l, "top": t, "width": r - l, "height": b - t})
+    found = ocr.read(pixels, *size, l, t)
     snap.cut += max(0, len(found) - CONTROLS)
     for name, rect in found[:CONTROLS]:
         snap.ocr = True
         snap.body.append(len(snap.elements))
         snap.elements.append(Element("text", name[:200], rect))
+
+
+def words_at(x: int, y: int) -> str:
+    """The line of text under a point, for apps that draw their own controls."""
+    import mss
+
+    from . import ocr
+    l, t, w, h = x - 220, y - 40, 440, 80
+    with mss.MSS() as m:
+        size, pixels = grab(m, {"left": l, "top": t, "width": w, "height": h})
+    for name, (a, b, c, d) in ocr.read(pixels, *size, l, t):
+        if a - 14 <= x <= c + 14 and b - 10 <= y <= d + 10:
+            return name[:100]
+    return ""
 
 
 def live_center(el: Element, snap: Snapshot) -> tuple[int, int]:
@@ -317,6 +445,18 @@ def activate(el: Element, double: bool = False, in_explorer: bool = False) -> bo
     def default():
         p = pattern(U.UIA_LegacyIAccessiblePatternId, U.IUIAutomationLegacyIAccessiblePattern)
         return p and p.CurrentDefaultAction and (p.DoDefaultAction, ())
+    if el.kind in ("item", "row", "treeitem") and not double:
+        if el.ref.CurrentFrameworkId == "Qt":
+            return False        # Qt highlights the entry but keeps acting on the old one; only a real click moves both
+        # A click on a list entry selects it. Some apps accept "invoke" here and then do nothing at all.
+        p = pattern(U.UIA_SelectionItemPatternId, U.IUIAutomationSelectionItemPattern)
+        if p:
+            try:
+                p.Select()
+                if in_explorer or p.CurrentIsSelected:
+                    return True
+            except comtypes.COMError:
+                pass        # not selectable after all; press it instead
     if double:
         ways = (invoke,)
     elif el.kind in ("tab", "radio") or (in_explorer and el.kind in ("item", "row", "treeitem")):
@@ -349,28 +489,72 @@ class Shot:
     left: int
     top: int
     scale: float
+    size: tuple = ()
+    hwnd: int = 0
+    tiny: object = None     # a small copy, to tell whether anything changed
+    image: object = None    # the picture itself, for reading text on this PC
 
 
-def _middle(hwnd: int) -> tuple[int, int]:
-    r = wintypes.RECT()
-    if not hwnd or win32.is_mine(hwnd) or win32.user32.IsIconic(hwnd) \
-            or not win32.user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(r)):
-        return win32.cursor()
-    return (r.left + r.right) // 2, (r.top + r.bottom) // 2
+def _share(a, b) -> float:
+    """How much of two small pictures differs in any colour: equally bright yellow and green are not the same."""
+    from PIL import ImageChops
+    d = ImageChops.difference(a.convert("RGB"), b.convert("RGB")).split()
+    counts = ImageChops.lighter(ImageChops.lighter(d[0], d[1]), d[2]).histogram()
+    return sum(counts[13:]) / sum(counts)
+
+
+def difference(a: Shot, b: Shot) -> float:
+    """The share of the picture that changed, from 0 to 1."""
+    if a.tiny is None or b.tiny is None or a.tiny.size != b.tiny.size:
+        return 1.0
+    return _share(a.tiny, b.tiny)
+
+
+def moved(a: Shot, b: Shot, x: float, y: float) -> bool:
+    """Whether the thing at (x, y) in picture `a` is no longer there in `b`."""
+    if a.tiny is None or b.tiny is None or a.tiny.size != b.tiny.size or not a.size:
+        return False
+    k = a.tiny.width / a.size[0]
+    box = (max(0, round((x - 60) * k)), max(0, round((y - 24) * k)), min(a.tiny.width, round((x + 60) * k) + 1),
+           min(a.tiny.height, round((y + 24) * k) + 1))
+    if box[0] >= box[2] or box[1] >= box[3]:
+        return False
+    return _share(a.tiny.crop(box), b.tiny.crop(box)) > 0.06
+
+
+def find_text(shot: Shot, text: str) -> list[tuple[int, int, int, int]]:
+    """Where `text` is printed in the picture, read on this PC. Empty when it cannot be read."""
+    from . import ocr
+
+    def plain(s: str) -> str:
+        return "".join(c for c in s.lower() if c.isalnum())
+    want = plain(text)
+    if len(want) < 3 or shot.image is None:
+        return []
+    lines = [(plain(n), box) for n, box in ocr.read(shot.image.convert("RGB").tobytes("raw", "BGRX"), *shot.image.size, 0, 0)]
+    exact = [box for n, box in lines if n == want]
+    return exact or [(round(a + (c - a) * n.index(want) / len(n)), b, round(a + (c - a) * (n.index(want) + len(want)) / len(n)), d)
+                     for n, (a, b, c, d) in lines if want in n]
 
 
 def look() -> Shot:
-    """A JPEG of the monitor showing the active window, for what words cannot describe."""
+    """A JPEG of the active window only, for what words cannot describe."""
     import mss
     from PIL import Image
-    x, y = _middle(win32.foreground())
+    h, r = win32.foreground(), wintypes.RECT()
+    if not h or win32.is_mine(h) or not win32.user32.GetWindowRect(wintypes.HWND(h), ctypes.byref(r)):
+        raise RuntimeError("no window is active")
     with mss.MSS() as m:
-        mon = next((d for d in m.monitors[1:] if d["left"] <= x < d["left"] + d["width"]
-                    and d["top"] <= y < d["top"] + d["height"]), m.monitors[1])
-        raw = m.grab(mon)
-    img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
-    scale = max(1.0, img.width / 1280)
+        v = m.monitors[0]
+        l, t = max(r.left, v["left"]), max(r.top, v["top"])
+        right, bottom = min(r.right, v["left"] + v["width"]), min(r.bottom, v["top"] + v["height"])
+        if right - l < 10 or bottom - t < 10:
+            raise RuntimeError("the active window is not visible")
+        size, pixels = grab(m, {"left": l, "top": t, "width": right - l, "height": bottom - t})
+    img = Image.frombytes("RGB", size, pixels, "raw", "BGRX")
+    scale = max(1.0, max(img.size) / 1280)
     img = img.resize((round(img.width / scale), round(img.height / scale)))
+    tiny = img.resize((320, max(1, round(320 * img.height / img.width))))
     buf = io.BytesIO()
-    img.save(buf, "JPEG", quality=70)
-    return Shot("data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode(), mon["left"], mon["top"], scale)
+    img.save(buf, "JPEG", quality=80)
+    return Shot("data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode(), l, t, scale, img.size, h, tiny, img)

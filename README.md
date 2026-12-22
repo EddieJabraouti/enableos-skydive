@@ -3,9 +3,10 @@
 A voice control bar for Windows. Say what you want and it happens; it only talks back when you ask
 a question or it needs a decision.
 
-Double-click `EnableOS.cmd`, click **Talk**, and speak. It keeps listening until you click **Stop**.
+Open `dist\EnableOS\EnableOS.exe` (build it once, below) or double-click `EnableOS.cmd`, then click **Talk**, and speak. It keeps listening until you click **Stop**.
 
-Simple commands need no API key. For everything else, set `OPENAI_API_KEY` first. To see actions and
+Simple commands need no API key. For everything else, copy `.env.example` to `.env`, put your
+OpenAI key in it and restart. That file is git-ignored and overrides any `OPENAI_API_KEY` set in Windows. To see actions and
 timings, run `uv run python -m enableos -v` instead.
 
 The first run downloads three small models (81 MB) to `%LOCALAPPDATA%\EnableOS\models`.
@@ -78,6 +79,57 @@ EnableOS is started as administrator too.
 **Confirmations** (`actions.py`). Decided in code, not by the model: PowerShell commands, risky buttons
 (send, delete, buy...), delete keys, and Enter in chat, mail and terminal windows. Silence means no.
 This is a word list, so an icon with no name or an unusual label can get past it.
+
+The bar and the agent's cursor show up in screenshots, recordings and screen shares. They are left out only of the
+captures the app takes for itself.
+
+## Screenshots
+
+The model normally gets text, and after the first look only what changed. When text is not enough it can ask for one
+picture of the active window. Set `ENABLEOS_SCREENSHOTS` in `.env` to `allow` (default), `ask` or `never`.
+
+## Tasks
+
+"Play this", "go through all of these", "keep doing it until it's done": the request becomes a task that keeps going until
+the goal is visibly reached, it gets stuck, or it hits a limit. The bar shows the goal, step and cost.
+
+- Say "stop", click Stop or press Esc twice to end it. "Keep going" resumes the last one.
+- Talking does not cancel a task. What you say is passed to it, so you can steer.
+- A task pauses at $0.50 (`ENABLEOS_TASK_BUDGET`), 400 steps or 30 minutes.
+- Tasks are done by sight. Every turn, `ENABLEOS_TASK_MODEL` (default `gpt-6-luna`) gets a picture of the active window, its own
+  notes and its last moves. It keeps notes on each app's layout in `memory.db` and reuses them next time.
+- Requests that turn out to need more than 3 steps are handed to the same model. The realtime model does quick ones.
+- It borrows your mouse for each click, and does not act if you have switched to another window.
+
+## Showing it how
+
+Say "watch me", do it, and talk it through if you like. Say "done" and it writes itself a lesson: the job, your rule or strategy,
+the layout and the steps. Then "your turn", or any later task in that app, uses it.
+
+- Up to 14 pictures of the active window, your clicks and what you said go to OpenAI when you say "done". Stop sends nothing.
+- Which letters you type is never recorded, though typed text can be visible in the pictures. Private browser windows are skipped.
+- Only the written lesson is kept, in `memory.db`.
+
+## Learning from you
+
+When a request fails, do it yourself. EnableOS watches from the request until you pause for 12 seconds (longer while Roblox loads) or arrive, then
+links what you said to what you did. Next time it runs those steps, however the phrase was transcribed.
+
+- Destinations beat clicks: a Roblox game, web page, folder or app is reopened directly. Other steps are replayed by name.
+- If what you did does not resemble what you said, it asks before saving. No answer means no.
+- Say "forget that", "forget everything", or "what have you learned". Routines that fail twice stop being used.
+- It never records which keys you press. It reads finished text from ordinary fields, never from password fields, and
+  ignores private browser windows. Sign-in details are removed from web addresses.
+- Everything is in `%LOCALAPPDATA%\EnableOS\memory.db`, unencrypted. `ENABLEOS_LEARN=off` in `.env` turns it off.
+
+## Building the exe
+
+```powershell
+uv run pyinstaller packaging/EnableOS.spec --noconfirm
+```
+
+The result is the folder `dist\EnableOS` (about 230 MB). Keep `EnableOS.exe` together with `_internal`. It is not
+code-signed, so Windows may warn about it on other PCs. `EnableOS.exe --check result.txt` tests a build.
 
 ## What leaves this PC
 

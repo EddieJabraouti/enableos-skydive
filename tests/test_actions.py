@@ -84,3 +84,21 @@ def test_press_uses_automation_and_leaves_the_mouse(rig, monkeypatch):
     monkeypatch.setattr(screen, "activate", lambda *a: False)       # offers no way in: borrow the mouse
     rig.run("click", {"id": 0})
     assert rig.started == ["mouse"]
+
+
+@pytest.mark.parametrize("mode,asks,sent", [("allow", False, True), ("ask", True, False), ("never", False, False)])
+def test_screenshot_setting(rig, monkeypatch, mode, asks, sent):
+    monkeypatch.setattr(screen, "look", lambda: "shot")
+    rig.screenshots, rig.acted = mode, False
+    out = rig.run("look", {})
+    assert bool(rig.asked) == asks and (rig.shot == "shot") == sent and out.startswith("error") != sent
+    assert not rig.acted
+
+
+def test_typing_into_a_button_is_refused_and_invented_arguments_are_ignored(rig, monkeypatch):
+    typed = []
+    monkeypatch.setattr(win32, "type_text", lambda text, stop: typed.append(text))
+    rig.seen = screen.Snapshot("App", "a.exe", [screen.Element("button", "Rename", (0, 0, 9, 9))], body=[0])
+    rig.acted = False
+    assert rig.run("type_text", {"text": "Money", "id": 0}).startswith("error") and not typed and not rig.acted
+    assert rig.run("type_text", {"text": "Money", "action": "left"}) == "typed" and typed == ["Money"] and rig.acted

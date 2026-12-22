@@ -20,6 +20,8 @@ user32.WindowFromPoint.argtypes = [w.POINT]
 user32.WindowFromPoint.restype = w.HWND
 user32.GetForegroundWindow.restype = w.HWND
 user32.GetShellWindow.restype = w.HWND
+user32.GetAncestor.restype = w.HWND
+user32.GetAncestor.argtypes = [w.HWND, w.UINT]
 user32.MonitorFromWindow.restype = w.HANDLE
 user32.MonitorFromWindow.argtypes = [w.HWND, w.DWORD]
 user32.SendMessageTimeoutW.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPCWSTR, w.UINT, w.UINT, ctypes.c_void_p]
@@ -64,9 +66,12 @@ VK = {"ctrl": 0x11, "control": 0x11, "shift": 0x10, "alt": 0x12, "win": 0x5B, "w
       "previous": 0xB1, **{f"f{i}": 0x6F + i for i in range(1, 25)}}
 _EXT = {0x5B, 0x2E, 0x2D, 0x24, 0x23, 0x21, 0x22, 0x25, 0x26, 0x27, 0x28, 0xB3, 0xB0, 0xB1}
 last_injected_esc = 0.0
+last_injected = 0.0         # tells our own clicks and keys from the user's
 
 
 def _send(events: list[INPUT]) -> None:
+    global last_injected
+    last_injected = time.monotonic()
     arr = (INPUT * len(events))(*events)
     if user32.SendInput(len(events), arr, ctypes.sizeof(INPUT)) != len(events):
         raise RuntimeError("Windows blocked the input (the target app may be running as administrator)")
@@ -128,18 +133,65 @@ def click(button: str = "left", count: int = 1) -> None:
     _send([INPUT(0, _U(mi=_MI(0, 0, 0, f, 0, 0))) for _ in range(count) for f in (down, up)])
 
 
-def tap(x: int, y: int, button: str = "left", count: int = 1) -> None:
+def tap(x: int, y: int, button: str = "left", count: int = 1, held: float = 0) -> None:
     """A real click for things automation cannot press. The mouse is back where it was in ~30 ms."""
-    hit = user32.WindowFromPoint(w.POINT(x, y))
-    if hit and is_mine(hit):
-        raise RuntimeError("the EnableOS bar is covering that spot")
     home = cursor()
+    hit = user32.WindowFromPoint(w.POINT(x, y))
+    bar = user32.GetAncestor(hit, 2) if hit and is_mine(hit) else 0
+    if bar:                 # our bar is over that spot: let this one click fall through it
+        style = user32.GetWindowLongW(w.HWND(bar), -20)
+        user32.SetWindowLongW(w.HWND(bar), -20, style | 0x80020)
     user32.SetCursorPos(x, y)
     try:
-        click(button, count)
+        if held:            # games sample the mouse once a frame and miss an instant click
+            down, up = {"left": (2, 4), "right": (8, 16)}[button]
+            for _ in range(count):
+                time.sleep(0.03)
+                _send([INPUT(0, _U(mi=_MI(0, 0, 0, down, 0, 0)))])
+                time.sleep(held)
+                _send([INPUT(0, _U(mi=_MI(0, 0, 0, up, 0, 0)))])
+        else:
+            click(button, count)
         time.sleep(0.03)
     finally:
         user32.SetCursorPos(*home)
+        if bar:
+            user32.SetWindowLongW(w.HWND(bar), -20, style)
+
+
+def hover(x: int, y: int, seconds: float, stop: threading.Event) -> None:
+    home = cursor()
+    user32.SetCursorPos(x, y)
+    try:
+        stop.wait(seconds)
+    finally:
+        user32.SetCursorPos(*home)
+
+
+def drag(x: int, y: int, x2: int, y2: int, stop: threading.Event) -> None:
+    """Press, glide, release. The button is always released, whatever happens."""
+    home = cursor()
+    user32.SetCursorPos(x, y)
+    _send([INPUT(0, _U(mi=_MI(0, 0, 0, 2, 0, 0)))])
+    try:
+        for i in range(1, 21):
+            if stop.wait(0.015):
+                break
+            user32.SetCursorPos(x + (x2 - x) * i // 20, y + (y2 - y) * i // 20)
+        time.sleep(0.03)
+    finally:
+        _send([INPUT(0, _U(mi=_MI(0, 0, 0, 4, 0, 0)))])
+        time.sleep(0.03)
+        user32.SetCursorPos(*home)
+
+
+def hold(combo: str, seconds: float, stop: threading.Event) -> None:
+    codes = parse_combo(combo)
+    _send([_key(c) for c in codes])
+    try:
+        stop.wait(seconds)
+    finally:
+        _send([_key(c, True) for c in reversed(codes)])
 
 
 def wheel(notches: int) -> None:

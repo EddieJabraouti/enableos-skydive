@@ -8,6 +8,7 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import inspect
 import threading
 import time
 from typing import Callable
@@ -20,6 +21,7 @@ RISKY_NAME = re.compile(
     r"\b(?:send|delete|remove|erase|discard|empty|format|uninstall|reset|buy|pay|purchase|checkout|check out|"
     r"place order|order now|subscribe|transfer|submit|post|publish|tweet|reply|share|sign out|log out|shut ?down|"
     r"restart|allow|accept|agree|run|install|yes|confirm)\b", re.I)
+MONEY = re.compile(r"[$€£]\s?\d|\d[.,]\d\d\s?(?:€|usd|eur|gbp)|\bpurchase|\bcheck ?out\b|\bpay\b|\brobux\b", re.I)
 RISKY_KEYS = {"delete", "shift+delete", "ctrl+enter", "alt+f4", "alt+s", "ctrl+w", "ctrl+d", "ctrl+shift+enter"}
 # In these apps Enter sends a message or runs a command.
 ENTER_ACTS = re.compile(r"^(?:discord|slack|ms-teams|teams|whatsapp.*|telegram|signal|outlook|olk|messenger|"
@@ -53,11 +55,15 @@ TOOLS = [
     _tool("click", "Click an item by its [number] in the latest <screen>. It is pressed directly, without the mouse. "
           "Set mouse=true only to retry when nothing changed.", ("id",), id=I,
           button=_enum("left", "right"), double={"type": "boolean"}, mouse={"type": "boolean"}),
-    _tool("click_at", "Click a pixel in the latest look image. Only when the control is not in <screen>.",
-          ("x", "y"), x=I, y=I, double={"type": "boolean"}),
+    _tool("start_task", "Hand over a long, many-step or visual job: play a game, go through a list, use an app that shows no "
+          "controls. It sees the screen and carries on until the job is done. Call it alone.", ("goal", "done_when"),
+          goal={"type": "string", "description": "The whole job, with everything the user said about it"},
+          done_when={"type": "string", "description": "What will be visible when it is really finished"}),
+    _tool("watch_user", "The user wants to show you how something is done, or wants you to watch them do or play something. "
+          "Call it alone; the app then watches until they say done."),
     _tool("scroll", "Scroll the active window.", ("direction",), direction=_enum("up", "down"), amount=I),
-    _tool("wait", "Wait for something to load, then get a fresh <screen>.", ("seconds",), seconds={"type": "number"}),
-    _tool("look", "Get a screenshot. Slow: use only if <screen> does not have what you need."),
+    _tool("wait", "Wait for something to load, then get a fresh <screen>.", ("seconds",), seconds={"type": "number", "description": "up to 15"}),
+    _tool("look", "Get a screenshot of the active window. Slow: use only if <screen> does not have what you need."),
     _tool("run_powershell", "Last resort for system tasks no other tool covers. The user must approve it.",
           ("command",), command=S),
 ]
@@ -70,9 +76,15 @@ SHORTCUTS = {"copy": "ctrl+c", "paste": "ctrl+v", "cut": "ctrl+x", "undo": "ctrl
              "back": "alt+left", "forward": "alt+right", "zoom in": "ctrl+=", "zoom out": "ctrl+-"}
 
 
+NOT_FIELDS = {"button", "link", "checkbox", "radio", "menuitem", "tab", "item", "treeitem"}
+
+
 class Actions:
     def __init__(self, catalog: Catalog, confirm: Callable[[str], bool],
-                 show: Callable[[tuple, str], None] = lambda rect, label: None):
+                 show: Callable[[tuple, str], None] = lambda rect, label: None, screenshots: str = "allow", memory=None):
+        self.memory = memory        # routines the user has taught
+        self.acted = False          # has anything worked since the screen was last read?
+        self.screenshots = screenshots       # allow | ask | never
         self.show = show                     # draws the agent's cursor; never waited for
         self.named: tuple[screen.Snapshot, screen.Element] | None = None
         self.catalog = catalog
@@ -91,6 +103,8 @@ class Actions:
         try:
             if fn is None:
                 return f"error: unknown tool {tool}"
+            known = inspect.signature(fn).parameters
+            args = {k: v for k, v in args.items() if k in known or k == "guessed"}     # models invent extras
             if self.stop.is_set():
                 raise win32.Interrupted
             if why := self.risk(tool, args):
@@ -98,7 +112,11 @@ class Actions:
                     return "error: the user declined"
                 if self.stop.is_set():
                     raise win32.Interrupted
-            return fn(**args) or "ok"
+            if "guessed" not in known:
+                args.pop("guessed", None)
+            out = fn(**args) or "ok"
+            self.acted = self.acted or tool != "look"      # looking changes nothing, so there is nothing to wait for
+            return out
         except win32.Interrupted:
             self.stop.set()
             return "error: the user interrupted; stop and wait for them"
@@ -113,13 +131,20 @@ class Actions:
             return f'Click "{el.name}"?' if RISKY_NAME.search(el.name) else None
         if tool == "window" and a.get("guessed"):      # inferred from meaning, and closing can lose your place
             return f"Close {a['app']}?"
+        if tool == "look" and self.screenshots == "ask":
+            return f"Send a screenshot of {win32.title(win32.foreground()) or 'the active window'} to OpenAI?"
+        if tool == "click_when_ready":
+            return f'Click "{a["name"]}"?' if RISKY_NAME.search(a["name"]) else None
         if tool == "click_named":
             el = self._find(a["name"])
             return f'Click "{el.name}"?' if RISKY_NAME.search(el.name) else None
         if tool == "click_at":
             name = screen.name_at(*self._pixel(a["x"], a["y"]))
-            return f'Click "{name}"?' if RISKY_NAME.search(name) else None
-        if tool == "press_keys":
+            if RISKY_NAME.search(name):
+                return f'Click "{name}"?'
+            seen = "" if name else self._words(a["x"], a["y"])      # drawn by the app itself
+            return f'This may cost real money. Click "{seen}"?' if MONEY.search(seen) else None
+        if tool in ("press_keys", "hold_keys"):
             keys = a["keys"].lower().replace(" ", "")
             h = win32.foreground()
             parts = set(keys.split("+"))
@@ -218,6 +243,8 @@ class Actions:
     def do_type_text(self, text: str, id: int | None = None) -> str:
         if id is not None:
             el = self._element(id)
+            if el.kind in NOT_FIELDS:
+                raise ValueError(f"[{id}] is a {el.kind}, not a text field; nothing was typed")
             self.show(el.rect, "typing")
             if not screen.activate(el):
                 win32.tap(*screen.live_center(el, self.seen))
@@ -255,24 +282,77 @@ class Actions:
         self.named = snap, found[0]
         return found[0]
 
-    def do_click_at(self, x: int, y: int, double: bool = False) -> str:
+    def do_replay(self, id: int) -> str:
+        """Does what the user showed. Each step passes the same checks as any other action."""
+        r = self.memory and self.memory.get(id)
+        if not r:
+            raise ValueError("that was forgotten")
+        for n, (tool, args) in enumerate(r.steps, 1):
+            out = self.run(tool, args, self.stop)
+            if self.stop.is_set():
+                raise win32.Interrupted
+            if out.startswith("error"):
+                raise RuntimeError(f"step {n} of {len(r.steps)} of what you showed me failed ({out.removeprefix('error: ')})")
+        return f"did what you showed me for {r.said}"
+
+    def do_open_place(self, place: str) -> str:
+        if not re.fullmatch(r"\d{1,20}", place):
+            raise ValueError("not a Roblox game")
+        return self._start(f"roblox://experiences/start?placeId={place}", "Roblox game")
+
+    def do_click_when_ready(self, name: str, exe: str, button: str = "left", double: bool = False) -> str:
+        """Waits for the app and the item to appear, because the step before may still be loading."""
+        end = time.monotonic() + 10
+        while True:
+            snap = screen.snapshot()
+            found = [e for e in snap.elements if e.name == name] if exe in (snap.exe, "shell") else []
+            if len(found) == 1:
+                return self._press(found[0], snap, button, double)
+            if time.monotonic() > end:
+                raise ValueError(f'"{name}" {"is there more than once" if found else "did not appear"}')
+            if self.stop.wait(0.2):
+                raise win32.Interrupted
+
+    def do_click_at(self, x: float, y: float, double: bool = False, button: str = "left") -> str:
         px, py = self._pixel(x, y)
         self.show((px, py, px, py), "")
-        win32.tap(px, py, "left", 2 if double else 1)
+        win32.tap(px, py, button, 2 if double else 1, held=0.05)
         return "clicked"
+
+    def do_drag(self, x: float, y: float, x2: float, y2: float) -> str:
+        a, b = self._pixel(x, y), self._pixel(x2, y2)
+        self.show((*b, *b), "")
+        win32.drag(*a, *b, self.stop)
+        return "dragged"
+
+    def do_hover(self, x: float, y: float) -> str:
+        win32.hover(*self._pixel(x, y), 0.6, self.stop)
+        return "hovered"
+
+    def do_hold_keys(self, keys: str, seconds: float) -> str:
+        win32.hold(keys, max(0.05, min(5, seconds)), self.stop)
+        return f"held {keys}"
+
+    def _words(self, x: float, y: float) -> str:
+        try:
+            return screen.words_at(*self._pixel(x, y))
+        except Exception:
+            return ""
 
     def do_scroll(self, direction: str, amount: int = 6) -> str:
         win32.scroll(max(1, min(50, amount)) * (1 if direction == "up" else -1))
         return f"scrolled {direction}"
 
     def do_wait(self, seconds: float) -> str:
-        if self.stop.wait(max(0.1, min(5, seconds))):
+        if self.stop.wait(max(0.1, min(15, seconds))):
             raise win32.Interrupted
         return "waited"
 
     def do_look(self) -> str:
+        if self.screenshots == "never":
+            raise RuntimeError("the user has turned screenshots off")
         self.shot = screen.look()
-        return "image attached"
+        return "sent a screenshot"
 
     def do_run_powershell(self, command: str) -> str:
         p = subprocess.Popen(["powershell", "-NoProfile", "-NonInteractive", "-Command", command],
@@ -293,11 +373,15 @@ class Actions:
         return out or "ok" if p.returncode == 0 else f"error: exit {p.returncode}: {out}"
 
     def _element(self, id: int) -> screen.Element:
-        if not 0 <= id < len(self.seen.elements):
+        if not (el := self.seen.by_id(id)):
             raise ValueError(f"no control [{id}] on screen")
-        return self.seen.elements[id]
+        return el
 
-    def _pixel(self, x: int, y: int) -> tuple[int, int]:
+    def _pixel(self, x: float, y: float) -> tuple[int, int]:
         if not self.shot:
             raise ValueError("call look first")
+        if not (0 <= x < self.shot.size[0] and 0 <= y < self.shot.size[1]):
+            raise ValueError(f"({x}, {y}) is outside the picture")
+        if self.shot.hwnd and win32.foreground() != self.shot.hwnd:     # never click into whatever the user switched to
+            raise RuntimeError("a different window is in front now; focus the right one or look again")
         return round(self.shot.left + x * self.shot.scale), round(self.shot.top + y * self.shot.scale)

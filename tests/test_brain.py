@@ -9,6 +9,9 @@ import pytest
 import websockets
 
 from enableos.brain import Brain
+from enableos.screen import Element, Snapshot
+
+SCR = Snapshot("scr")
 
 
 class Server:
@@ -81,7 +84,7 @@ def rig():
 
     def observe():
         s.looks += 1
-        return "after", None
+        return Snapshot("after", hwnd=s.looks), None
     b = Brain("k", "m", execute, observe, s.texts.append, s.states.append)
     b.url = f"ws://127.0.0.1:{s.port}"
     b.connect()
@@ -93,7 +96,7 @@ def rig():
 def test_final_call_needs_no_second_response(rig):
     b, s = rig
     s.script = [[("set_theme", {"mode": "dark", "final": True})]]
-    b.ask([], "scr")
+    b.ask([], SCR)
     wait(s.outputs)
     time.sleep(0.2)
     assert s.calls == ["set_theme"] and s.n == 1 and s.texts == [] and s.looks == 0
@@ -102,7 +105,7 @@ def test_final_call_needs_no_second_response(rig):
 def test_unfinished_call_gets_a_fresh_screen_and_only_one_is_kept(rig):
     b, s = rig
     s.script = [[("click", {"id": 1, "final": False})], [("click", {"id": 2, "final": True})]]
-    b.ask(["opened Steam"], "scr")
+    b.ask(["opened Steam"], SCR)
     wait(lambda: len(s.outputs()) == 2)
     assert s.n == 2 and s.looks == 1 and s.types().count("conversation.item.delete") == 1
     assert any("<done>opened Steam</done>" in json.dumps(e) for e in s.got)
@@ -112,7 +115,7 @@ def test_failure_goes_back_even_when_marked_final(rig):
     b, s = rig
     s.result = lambda t, a: "error: no app"
     s.script = [[("open", {"final": True})], ["Which app do you mean?"]]
-    b.ask([], "scr")
+    b.ask([], SCR)
     wait(lambda: s.texts)
     assert s.n == 2
 
@@ -121,7 +124,7 @@ def test_decline_ends_the_turn(rig):
     b, s = rig
     s.result = lambda t, a: "error: the user declined"
     s.script = [[("run_powershell", {"final": False})]]
-    b.ask([], "scr")
+    b.ask([], SCR)
     wait(s.outputs)
     time.sleep(0.2)
     assert s.n == 1
@@ -130,9 +133,9 @@ def test_decline_ends_the_turn(rig):
 def test_new_request_replaces_one_in_flight(rig):
     b, s = rig
     s.script = [["hang"], [("open", {"final": True})]]
-    b.ask([], "one")
+    b.ask([], SCR)
     wait(lambda: b.active == "r1")
-    b.ask([], "two")
+    b.ask([], SCR)
     wait(s.outputs)
     assert s.n == 2 and "response.cancel" in s.types() and s.calls == ["open"]
 
@@ -140,8 +143,8 @@ def test_new_request_replaces_one_in_flight(rig):
 def test_back_to_back_requests_do_not_run_the_first(rig):
     b, s = rig
     s.script = [[("old", {"final": True})], [("new", {"final": True})]]
-    b.ask([], "one")
-    b.ask([], "two")
+    b.ask([], SCR)
+    b.ask([], SCR)
     wait(lambda: "new" in s.calls)
     assert s.calls == ["new"]
 
@@ -151,7 +154,7 @@ def test_every_call_is_answered_once_after_cancel(rig):
     gate = threading.Event()
     s.result = lambda t, a: gate.wait(2) and "ok"
     s.script = [[("click", {"final": False}), ("click", {"final": False})]]
-    b.ask([], "scr")
+    b.ask([], SCR)
     wait(lambda: len(s.calls) == 2)
     b.cancel()
     wait(lambda: len(s.outputs()) == 2)
@@ -163,7 +166,7 @@ def test_every_call_is_answered_once_after_cancel(rig):
 def test_bad_key_stops_retrying_and_is_not_shown(rig):
     b, s = rig
     s.script = [["badkey"]]
-    b.ask([], "scr")
+    b.ask([], SCR)
     wait(lambda: any(x.startswith("error") for x in s.states))
     time.sleep(1.4)
     assert s.connections == 1 and "sk-secret" not in "".join(s.states)
@@ -171,11 +174,11 @@ def test_bad_key_stops_retrying_and_is_not_shown(rig):
 
 def test_words_spoken_while_connecting_are_kept(rig):
     _, s = rig
-    b = Brain("k", "m", lambda t, a: None, lambda: ("", None), s.texts.append, s.states.append)
+    b = Brain("k", "m", lambda t, a: None, lambda: (SCR, None), s.texts.append, s.states.append)
     b.url = f"ws://127.0.0.1:{s.port}"
     b.connect()
     b.audio(b"ab")
-    b.ask([], "scr")
+    b.ask([], SCR)
     wait(lambda: s.n == 1)
     t = s.types()[1:]           # after the fixture's own session.update
     assert t[0] == "session.update" and t.index("input_audio_buffer.append") < t.index("input_audio_buffer.commit")
@@ -185,7 +188,7 @@ def test_words_spoken_while_connecting_are_kept(rig):
 def test_one_session_carries_many_requests(rig):
     b, s = rig
     for i in range(3):
-        b.ask([], f"scr{i}")
+        b.ask([], SCR)
         wait(lambda: s.n == i + 1 and b.active is None)
     assert s.connections == 1 and s.types().count("session.update") == 1
 
@@ -196,3 +199,18 @@ def test_a_dropped_session_reconnects_with_a_recap(rig):
     b.loop.call_soon_threadsafe(lambda: b.loop.create_task(b.ws.close()))     # as the 60 minute limit does
     wait(lambda: s.connections == 2 and any("<earlier>" in json.dumps(e) for e in s.got))
     assert s.n == 0         # recalled, not acted on
+
+
+def test_later_steps_send_only_what_changed(rig):
+    b, s = rig
+    rows = [Element("item", f"File {i}", (0, i, 9, i + 9)) for i in range(40)]
+    one = Snapshot("Files", "f.exe", rows, body=[*range(40)], hwnd=5, epoch=1)
+    two = Snapshot("Files", "f.exe", [*rows, Element("button", "Rename", (0, 0, 9, 9), id=77)], body=[*range(41)], hwnd=5, epoch=1)
+    other = Snapshot("Mail", "m.exe", hwnd=6, epoch=2)
+    for i, snap in enumerate((one, two, other)):
+        b.ask([], snap)
+        wait(lambda: s.n == i + 1 and b.active is None)
+    sent = [e["item"]["content"][0]["text"] for e in s.got if e.get("item", {}).get("id", "").startswith("screen_")]
+    assert sent[0].startswith("<screen>") and sent[2].startswith("<screen>")
+    assert sent[1] == '<changes>\nnew, after [39]:\n[77] button "Rename"\n</changes>'
+    assert s.types().count("conversation.item.delete") == 2        # the new window clears the screen and its update

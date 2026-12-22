@@ -1,13 +1,12 @@
 """The bar. Never takes focus, so the app you are controlling keeps it."""
 from __future__ import annotations
 
-import ctypes
-
 from PySide6.QtCore import QPoint, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFontMetrics, QPainter
 from PySide6.QtWidgets import (QApplication, QFrame, QGraphicsDropShadowEffect, QHBoxLayout, QLabel, QPushButton,
                                QVBoxLayout, QWidget)
 
+from . import screen
 from .ghost import Ghost
 
 STYLE = """
@@ -57,6 +56,7 @@ class Overlay(QWidget):
     # Session threads call the lowercase methods below; the signals carry them to the UI thread.
     s_state, s_heard, s_popup, s_ask = Signal(str), Signal(str), Signal(str), Signal(str)
     s_did, s_dismiss, s_level = Signal(str, object), Signal(), Signal(float)
+    s_task, s_watch = Signal(str), Signal(bool)
     s_point = Signal(object, str)
     toggled, answered = Signal(), Signal(bool)
 
@@ -67,7 +67,7 @@ class Overlay(QWidget):
         self.setAttribute(Qt.WA_ShowWithoutActivating)
         self.setStyleSheet(STYLE)
         self.setFixedWidth(WIDTH + 2 * MARGIN)
-        self.mode, self.asking, self.mic = "off", False, False
+        self.mode, self.asking, self.mic, self.job, self.learning = "off", False, False, "", False
 
         self.dot = Dot()
         name = QLabel("aria", objectName="name")
@@ -130,7 +130,7 @@ class Overlay(QWidget):
         self.fade = QTimer(self)
         self.fade.setSingleShot(True)
         self.fade.timeout.connect(self._dismiss)
-        for sig, fn in ((self.s_state, self._state), (self.s_heard, self._heard), (self.s_did, self._did),
+        for sig, fn in ((self.s_state, self._state), (self.s_task, self._task), (self.s_watch, self._watching), (self.s_heard, self._heard), (self.s_did, self._did),
                         (self.s_popup, self._popup), (self.s_ask, self._ask), (self.s_dismiss, self._dismiss),
                         (self.s_level, self._level), (self.s_point, self.ghost.show)):
             sig.connect(fn)
@@ -139,8 +139,8 @@ class Overlay(QWidget):
         super().showEvent(e)
         area = QApplication.primaryScreen().availableGeometry()
         self.move(area.center().x() - self.width() // 2, area.top())
-        # Keep the bar out of the screenshots the model sees.
-        ctypes.windll.user32.SetWindowDisplayAffinity(ctypes.c_void_p(int(self.winId())), 0x11)
+        # People can record and stream the bar; only our own captures leave it out (see screen.grab).
+        screen.own_bars.add(int(self.winId()))
 
     # ---- called from any thread ----
     def state(self, name): self.s_state.emit(name)
@@ -151,6 +151,8 @@ class Overlay(QWidget):
     def dismiss(self): self.s_dismiss.emit()
     def level(self, value): self.s_level.emit(value)
     def point(self, rect, label): self.s_point.emit(rect, label)
+    def task(self, text): self.s_task.emit(text)
+    def watching(self, on): self.s_watch.emit(on)
 
     # ---- UI thread ----
     @staticmethod
@@ -159,6 +161,14 @@ class Overlay(QWidget):
 
     def _state(self, name):
         self.mode = name
+        self._refresh()
+
+    def _watching(self, on):
+        self.learning = on
+        self._refresh()
+
+    def _task(self, text):
+        self.job = text
         self._refresh()
 
     def set_mic(self, on):
@@ -170,6 +180,8 @@ class Overlay(QWidget):
         self._refresh()
 
     def _shown(self):
+        if self.job:
+            return "working"
         return self.mode if self.mic or self.mode == "working" else "off"
 
     def _refresh(self):
@@ -191,7 +203,12 @@ class Overlay(QWidget):
 
     def _rest(self):
         self.done.clear()
-        self.line.setText(HINT[self._shown()])
+        if self.job:            # goal, step and cost, for as long as the task runs
+            self._fit(self.line, self.job, 330)
+        elif self.learning and self.mic:
+            self.line.setText("Watching: show me how")
+        else:
+            self.line.setText(HINT[self._shown()])
 
     def _open(self, text, asking):
         self.asking = asking

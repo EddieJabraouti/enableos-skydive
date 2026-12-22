@@ -144,7 +144,9 @@ def number(s: str) -> int | None:
 class Reflex:
     """`screen()` gives the names of controls now visible; `is_open(name)` says if such a window exists."""
 
-    def __init__(self, catalog: Catalog, screen=lambda: [], is_open=lambda name: False, semantic=None):
+    def __init__(self, catalog: Catalog, screen=lambda: [], is_open=lambda name: False, semantic=None,
+                 learned=lambda text, exact: None):
+        self.learned = learned      # what the user has taught: phrase -> routine id
         self.catalog, self.screen, self.is_open, self.semantic = catalog, screen, is_open, semantic
         self.names = [" ".join(words(e.name)) for e in catalog.entries]
 
@@ -228,7 +230,13 @@ class Reflex:
         return out
 
     def clause(self, t: str) -> Call | None:
-        return self.fixed(t) or self.on_object(t) or self.target(t)
+        """Taught phrases come first. One that only sounds similar waits until nothing else fits."""
+        if (i := self.learned(t, True)) is not None:
+            return call("replay", id=i)
+        if c := self.fixed(t) or self.on_object(t) or self.target(t):
+            return c
+        i = self.learned(t, False)
+        return None if i is None else call("replay", id=i)
 
     def on_object(self, t: str) -> Call | None:
         """An action verb plus something that exists: an open window, or a control on screen."""

@@ -4,8 +4,13 @@ import argparse
 import logging
 import os
 import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+from . import env
 
 DEFAULT_MODEL = "gpt-realtime-2.1-mini"
+TASK_MODEL = "gpt-6-luna"               # for long jobs and games, done by sight
 
 
 class Mic:
@@ -32,13 +37,81 @@ class Mic:
         self.bar.set_mic(True)
 
 
+def say(text: str, icon: int) -> None:
+    """To the terminal if there is one, otherwise in a message box."""
+    if sys.stdout is not None:
+        print(text)
+        return
+    import ctypes
+    ctypes.windll.user32.MessageBoxW(None, text, "EnableOS", icon | 0x10000)     # in front
+
+
 def first_instance() -> bool:
     """Two bars would both act on every command."""
     import ctypes
     k = ctypes.WinDLL("kernel32", use_last_error=True)
     k.CreateMutexW.restype = ctypes.c_void_p
-    first_instance.handle = k.CreateMutexW(None, False, "EnableOS-Skydive")     # held until exit
+    first_instance.handle = k.CreateMutexW(     # held until exit
+        None, False, os.environ.get("ENABLEOS_INSTANCE", "EnableOS-Skydive"))       # a build can be tried beside a live copy
     return ctypes.get_last_error() != 183
+
+
+def check(path: str) -> int:
+    """Exercises every native piece once and writes what happened, to prove a build is complete."""
+    from pathlib import Path
+
+    def settings():
+        file = env.load()
+        return f"{file or 'no .env file'}, key {'set' if os.environ.get('OPENAI_API_KEY') else 'not set'}"
+
+    def catalog():
+        from .catalog import Catalog
+        return f"{len(Catalog.load().entries)} apps"
+
+    def ears():
+        from . import models
+        from .ears import Ears
+        Ears(models.ensure(), None)
+        return "loaded"
+
+    def meaning():
+        from . import models
+        from .semantic import Semantic
+        return str(Semantic(models.ensure() / models.MEANING).classify("it's way too loud"))
+
+    def controls():
+        from . import screen
+        return f"{len(screen.snapshot().elements)} controls"
+
+    def reading():
+        from PIL import Image, ImageDraw, ImageFont
+
+        from . import ocr
+        img = Image.new("RGBA", (400, 80), "white")
+        ImageDraw.Draw(img).text((20, 15), "LIBRARY", "black", ImageFont.truetype("arial.ttf", 36))
+        return str([t for t, _ in ocr.read(img.tobytes(), 400, 80, 0, 0)])
+
+    def shot():
+        from . import screen
+        return f"{len(screen.look().data_url)} bytes"
+
+    def sound():
+        import sounddevice as sd
+
+        from . import win32
+        from pycaw.pycaw import AudioUtilities
+        AudioUtilities.GetSpeakers().EndpointVolume.GetMute()
+        return f"{len(sd.query_devices())} devices, window {win32.foreground() != 0}"
+
+    lines, bad = [], 0
+    for part in (settings, catalog, ears, meaning, controls, reading, shot, sound):
+        try:
+            lines.append(f"ok   {part.__name__}: {part()}")
+        except Exception as e:
+            bad += 1
+            lines.append(f"FAIL {part.__name__}: {type(e).__name__}: {e}")
+    Path(path).write_text("\n".join(lines), "utf-8")
+    return bad
 
 
 def main() -> int:
@@ -46,10 +119,14 @@ def main() -> int:
     ap.add_argument("--plan", metavar="TEXT", help="show what the local lane would do with TEXT, without doing it")
     ap.add_argument("--start", action="store_true", help="start listening immediately")
     ap.add_argument("-v", "--verbose", action="store_true", help="log actions and timings to this terminal")
+    ap.add_argument("--check", metavar="FILE", help="test every component and write the result to FILE")
     args = ap.parse_args()
+    if args.check:
+        return check(args.check)
     logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(name)s %(message)s")
     if args.verbose:
         logging.getLogger("enableos").setLevel(logging.INFO)
+    env.load()
     from .catalog import Catalog
     if args.plan:
         from .reflex import Reflex
@@ -65,25 +142,42 @@ def main() -> int:
 
     from PySide6.QtWidgets import QApplication
     if not first_instance():
-        print("EnableOS is already running.")
+        say("EnableOS is already running. Look for the bar at the top of your screen.", 0x40)
         return 1
     app = QApplication(sys.argv[:1])
     from . import models
     from .ears import Ears
+    from .memory import Memory
     from .overlay import Overlay
     from .semantic import Semantic
     from .session import Keys, Session
-    home = models.ensure()
     bar = Overlay()
+    if models.missing():
+        bar.line.setText("First run: downloading speech models (81 MB)")
+        bar.button.setEnabled(False)
+        bar.show()
+        with ThreadPoolExecutor(1) as pool:
+            job = pool.submit(models.ensure)
+            while not job.done():
+                app.processEvents()
+                time.sleep(0.02)
+            job.result()
+        bar.button.setEnabled(True)
+        bar.line.setText("Starting")
+        app.processEvents()
+    home = models.HOME
     session = Session(Catalog.load(), bar, os.environ.get("OPENAI_API_KEY"),
                       os.environ.get("ENABLEOS_MODEL", DEFAULT_MODEL),
-                      semantic=Semantic(home / models.MEANING))
+                      semantic=Semantic(home / models.MEANING), screenshots=env.screenshots(),
+                      memory=Memory(home.parent / "memory.db") if env.learning() else None,
+                      budget=env.budget(), task_model=os.environ.get("ENABLEOS_TASK_MODEL", TASK_MODEL))
     ears = Ears(home, session)
 
     mic = Mic(bar, session, ears)
     # The key thread only emits a signal, so the microphone is always handled on the UI thread.
     Keys(bar.toggled.emit, session.halt).start()
     bar.show()
+    bar._refresh()
     if args.start:
         mic.press()
     code = app.exec()
@@ -91,5 +185,16 @@ def main() -> int:
     return code
 
 
+def run() -> int:
+    """The windowed exe has no console, so a crash has to say something itself."""
+    try:
+        return main()
+    except Exception as e:
+        logging.exception("EnableOS stopped")
+        if sys.stderr is None:
+            say(f"EnableOS stopped. {type(e).__name__}: {e}", 0x10)
+        return 1
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(run())

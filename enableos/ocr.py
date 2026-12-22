@@ -15,17 +15,17 @@ _local = threading.local()
 Rect = tuple[int, int, int, int]
 
 
-def read(raw, left: int, top: int) -> list[tuple[str, Rect]]:
-    """`raw` is an mss capture whose top-left corner is at (left, top) on the desktop."""
+def read(pixels: bytes, width: int, height: int, left: int, top: int) -> list[tuple[str, Rect]]:
+    """`pixels` is BGRA, with its top-left corner at (left, top) on the desktop."""
     if not hasattr(_local, "engine"):
         _local.engine = OcrEngine.try_create_from_user_profile_languages()
         _local.loop = asyncio.new_event_loop()
     if not _local.engine:       # no language pack with text recognition installed
         return []
     writer = DataWriter()
-    writer.write_bytes(bytes(raw.bgra))
+    writer.write_bytes(pixels)
     bitmap = SoftwareBitmap.create_copy_from_buffer(writer.detach_buffer(), BitmapPixelFormat.BGRA8,
-                                                    raw.width, raw.height)
+                                                    width, height)
 
     async def recognise():
         return await _local.engine.recognize_async(bitmap)

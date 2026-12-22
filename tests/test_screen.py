@@ -1,4 +1,5 @@
 import threading
+import threading
 
 from enableos import ocr, screen
 from enableos.screen import Element, Snapshot
@@ -33,7 +34,7 @@ def test_changes():
 
 def test_text_marks_order_state_and_cuts():
     s = snap("Send", text=["Hello Dana"])
-    s.elements.append(Element("edit", "To", (0, 0, 9, 9), state='focused, contains "Dana"'))
+    s.elements.append(Element("edit", "To", (0, 0, 9, 9), state='focused, contains "Dana"', id=1))
     s.body.append(1)
     s.cut = 3
     out = s.text("press send")
@@ -53,19 +54,62 @@ def test_ocr_line_splits_at_wide_gaps():
     assert [t for t, _ in ocr.split(row)] == ["STORE", "LIBRARY", "Big Picture"]
 
 
-def test_look_uses_the_active_windows_monitor_not_the_mouses(monkeypatch):
-    import mss
-    left, right = ({"left": x, "top": 0, "width": 64, "height": 48} for x in (0, 64))
+def test_look_sees_only_the_active_window(monkeypatch):
     grabbed = []
 
-    class Fake:
-        monitors = [{}, left, right]
-        def __enter__(self): return self
-        def __exit__(self, *a): pass
-        def grab(self, mon):
-            grabbed.append(mon)
-            return type("Raw", (), {"size": (64, 48), "bgra": bytes(64 * 48 * 4)})
-    monkeypatch.setattr(mss, "MSS", Fake)
-    monkeypatch.setattr(screen.win32, "cursor", lambda: (5, 5))
-    monkeypatch.setattr(screen, "_middle", lambda h: (100, 20))
-    assert screen.look().left == 64 and grabbed == [right]
+    class U:
+        def GetWindowRect(self, h, ref):
+            r = ref._obj
+            r.left, r.top, r.right, r.bottom = 100, 50, 400, 250
+            return 1
+    monkeypatch.setattr(screen.win32, "user32", U())
+    monkeypatch.setattr(screen.win32, "foreground", lambda: 1)
+    monkeypatch.setattr(screen.win32, "is_mine", lambda h: False)
+    monkeypatch.setattr(screen, "grab", lambda m, a: grabbed.append(a) or ((a["width"], a["height"]), bytes(a["width"] * a["height"] * 4)))
+    shot = screen.look()
+    assert grabbed == [{"left": 100, "top": 50, "width": 300, "height": 200}] and (shot.left, shot.top) == (100, 50)
+
+
+def test_numbers_stay_put_and_updates_say_what_moved():
+    def read(*names, hwnd=9):
+        s = Snapshot("App", "a.exe", [Element("button", n, (0, 0, 9, 9), key=(n,)) for n in names], body=[*range(len(names))], hwnd=hwnd)
+        screen._number(s)
+        return s
+    pad = [f"Item {i}" for i in range(20)]
+    a, b = read("Save", "Open", *pad), read("New", "Save", *pad)
+    num = {e.name: e.id for e in a.elements}
+    assert b.by_id(num["Save"]).name == "Save" and b.by_id(num["Open"]) is None
+    up = b.update(a, "click save")
+    assert f"gone: [{num['Open']}]" in up and "new, at the top:" in up and f"probably: [{num['Save']}]" in up
+    b2 = read("New", "Save", *pad)
+    b2.elements[1].state = "focused"
+    assert b2.update(b) == f'now [{num["Save"]}] button "Save" (focused)'
+    assert read("Save", hwnd=10).update(b) is None          # another window: send it whole
+
+
+def test_our_own_captures_leave_the_bar_out(monkeypatch):
+    class Shot:
+        size, bgra = (10, 4), b"\xff" * 160
+    class M:
+        def grab(self, area): return Shot
+    class U:
+        def IsWindowVisible(self, h): return True
+        def GetWindowRect(self, h, ref):
+            r = ref._obj
+            r.left, r.top, r.right, r.bottom = 103, 49, 106, 52
+            return 1
+    monkeypatch.setattr(screen.win32, "user32", U())
+    monkeypatch.setattr(screen, "own_bars", {1})
+    monkeypatch.setattr(screen, "own_ghosts", set())
+    _, px = screen.grab(M(), {"left": 100, "top": 50, "width": 10, "height": 4})
+    black = {(i % 10, i // 10) for i in range(40) if px[i * 4:i * 4 + 4] == bytes(4)}
+    assert black == {(x, y) for x in (3, 4, 5) for y in (0, 1)}
+
+
+def test_a_focus_change_alone_is_not_the_result(monkeypatch):
+    def shot(state="", *more):
+        els = [Element("button", "Go", (0, 0, 9, 9), state=state), *(Element("edit", m, (0, 0, 9, 9)) for m in more)]
+        return Snapshot("App", "a.exe", els, body=[*range(len(els))], hwnd=1)
+    reads = [shot("focused"), shot("focused"), shot("focused", "New name")]
+    monkeypatch.setattr(screen, "snapshot", lambda: reads.pop(0))
+    assert len(screen.settled(shot(), threading.Event()).elements) == 2

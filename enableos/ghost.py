@@ -10,6 +10,8 @@ from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen, QPolygonF
 from PySide6.QtWidgets import QWidget
 
+from . import screen
+
 BLUE = QColor("#60a5fa")
 _user32 = ctypes.WinDLL("user32")
 _user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND] + [ctypes.c_int] * 4 + [wintypes.UINT]
@@ -31,7 +33,7 @@ class _Layer(QWidget):
 
     def showEvent(self, e):
         super().showEvent(e)
-        _user32.SetWindowDisplayAffinity(wintypes.HWND(int(self.winId())), 0x11)    # not in the model's screenshots
+        screen.own_ghosts.add(int(self.winId()))
 
 
 class _Outline(_Layer):
