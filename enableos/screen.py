@@ -34,6 +34,7 @@ CHROME = {"system", "minimize", "minimise", "maximize", "maximise", "restore", "
 STOPWORDS = set("the a an my this that it to in on of for and then with please click press select open choose go tap "
                 "hit button link tab icon menu item".split())
 _local = threading.local()
+_awake: set[int] = set()
 
 
 def _uia():
@@ -43,6 +44,11 @@ def _uia():
         except OSError:
             pass    # this thread already chose a mode
         _local.uia = comtypes.client.CreateObject(U.CUIAutomation, interface=U.IUIAutomation)
+        try:
+            # A press that opens a dialog may not return until it closes; do not wait for that.
+            _local.uia.QueryInterface(U.IUIAutomation2).TransactionTimeout = 3000
+        except comtypes.COMError:
+            pass
     return _local.uia
 
 
@@ -67,6 +73,7 @@ class Snapshot:
     body: list[int | str] = field(default_factory=list)     # reading order: element ids and plain text
     cut: int = 0
     ocr: bool = False
+    locked: bool = False    # runs as administrator, so Windows ignores us
     hwnd: int = 0
     rect: tuple = ()
 
@@ -80,7 +87,9 @@ class Snapshot:
             lines.append("(this app hides its controls; these are words read off the screen, clickable by number)")
         body = self.body or range(len(self.elements))
         lines += [f"[{x}] {self.elements[x].line()}" if isinstance(x, int) else f"  {x}" for x in body]
-        if not self.elements and self.exe:
+        if self.locked:
+            lines.append("(this app runs as administrator, so it cannot be controlled; tell the user)")
+        elif not self.elements and self.exe:
             lines.append("(nothing readable here; use look, then click_at)")
         if self.cut:
             lines.append(f"({self.cut} more items not listed; scroll or look if you need them)")
@@ -139,11 +148,18 @@ def snapshot() -> Snapshot:
     if h and not win32.is_mine(h):
         r = wintypes.RECT()
         win32.user32.GetWindowRect(wintypes.HWND(h), ctypes.byref(r))
-        snap = Snapshot(win32.title(h)[:120], win32.exe(h), hwnd=h, rect=(r.left, r.top, r.right, r.bottom))
+        snap = Snapshot(win32.title(h)[:120], win32.exe(h), hwnd=h, rect=(r.left, r.top, r.right, r.bottom),
+                        locked=win32.elevated(h))
     snap.others = [win32.title(o)[:60] for o in win32.windows() if o != h][:12]
     if snap.exe:
         try:
             _read_controls(snap)
+            if h not in _awake and win32.class_name(h).startswith(("Chrome_WidgetWin", "Mozilla")):
+                # Browsers and Electron apps start describing a page only once someone asks. Ask twice.
+                _awake.add(h)
+                time.sleep(0.4)
+                snap.elements, snap.body, snap.cut = [], [], 0
+                _read_controls(snap)
         except comtypes.COMError:
             pass    # the window closed or refuses automation
         if sum(isinstance(x, str) or snap.elements[x].name.lower() not in CHROME for x in snap.body) < SPARSE:
@@ -272,6 +288,52 @@ def live_center(el: Element, snap: Snapshot) -> tuple[int, int]:
     except (comtypes.COMError, AttributeError):
         pass
     raise RuntimeError(f'"{el.name}" is no longer on screen')
+
+
+def activate(el: Element, double: bool = False, in_explorer: bool = False) -> bool:
+    """Presses a control through Windows automation: no mouse, and the window need not be in front.
+    False means the control offers no such way in, and nothing was done."""
+    if el.ref is None:
+        return False
+    _uia()
+    if not el.ref.CurrentIsEnabled:
+        raise RuntimeError(f'"{el.name}" is disabled')
+    if el.kind in ("edit", "document"):
+        el.ref.SetFocus()
+        return True
+
+    def pattern(pid, iface):
+        p = el.ref.GetCurrentPattern(pid)
+        return p.QueryInterface(iface) if p else None
+    invoke = lambda: (p := pattern(U.UIA_InvokePatternId, U.IUIAutomationInvokePattern)) and (p.Invoke, ())
+    select = lambda: (p := pattern(U.UIA_SelectionItemPatternId, U.IUIAutomationSelectionItemPattern)) and (p.Select, ())
+    toggle = lambda: (p := pattern(U.UIA_TogglePatternId, U.IUIAutomationTogglePattern)) and (p.Toggle, ())
+
+    def expand():
+        p = pattern(U.UIA_ExpandCollapsePatternId, U.IUIAutomationExpandCollapsePattern)
+        return p and p.CurrentExpandCollapseState != 3 and (
+            p.Collapse if p.CurrentExpandCollapseState == 1 else p.Expand, ())
+
+    def default():
+        p = pattern(U.UIA_LegacyIAccessiblePatternId, U.IUIAutomationLegacyIAccessiblePattern)
+        return p and p.CurrentDefaultAction and (p.DoDefaultAction, ())
+    if double:
+        ways = (invoke,)
+    elif el.kind in ("tab", "radio") or (in_explorer and el.kind in ("item", "row", "treeitem")):
+        ways = (select, invoke, default)        # one click on a file selects it; it must not open it
+    elif el.kind == "combobox":
+        ways = (expand, invoke, default)
+    else:
+        ways = (invoke, toggle, select, expand, default)
+    for way in ways:
+        if found := way():
+            try:
+                found[0]()
+            except comtypes.COMError as e:
+                if e.hresult & 0xFFFFFFFF != 0x80131505:    # timed out: it went through and is showing a dialog
+                    raise RuntimeError(f'"{el.name}" did not respond') from e
+            return True
+    return False
 
 
 def name_at(x: int, y: int) -> str:

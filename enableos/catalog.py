@@ -42,7 +42,7 @@ class Entry:
 
 
 def words(s: str) -> list[str]:
-    return re.findall(r"[a-z0-9]+", s.lower().replace("'", "").replace("’", ""))
+    return re.findall(r"[a-z0-9]+", s.lower().replace("&", " and ").replace("'", "").replace("’", ""))
 
 
 def squash(s: str) -> str:

@@ -45,14 +45,15 @@ def rig(monkeypatch):
     return bar, ears, acts, m, say
 
 
-def test_talk_takes_one_request_then_closes(rig):
+def test_talk_stays_on_until_stop(rig):
     bar, ears, acts, _, say = rig
     bar.button.click()
     assert ears.mic and bar.button.text() == "Stop"
-    say("")                     # a cough does not use up the turn
-    assert ears.mic
-    say("open brave")
-    assert acts.ran == ["open"] and not ears.mic and bar.button.text() == "Talk"
+    for text in ("open brave", "", "never mind", "open brave"):
+        say(text)
+    assert ears.mic and acts.ran == ["open", "open"]
+    bar.button.click()
+    assert not ears.mic and bar.button.text() == "Talk"
 
 
 def test_second_click_cancels(rig):
@@ -62,30 +63,14 @@ def test_second_click_cancels(rig):
     assert not ears.mic and acts.ran == []
 
 
-def test_hotkey_keeps_listening(rig):
-    bar, ears, acts, _, say = rig
-    bar.hotkey.emit()
-    say("open brave")
-    say("open brave")
-    assert ears.mic and acts.ran == ["open", "open"]
-
-
-def test_silence_closes_but_not_mid_sentence(rig):
-    _, ears, _, m, _ = rig
-    m.press(once=True)
-    ears.stream = object()
-    m._idle()
-    assert ears.mic
-    ears.stream = None
-    m._idle()
-    assert not ears.mic
-
-
 def test_without_a_key_the_rest_is_explained(rig):
     bar, _, acts, _, say = rig
     bar.button.click()
     say("reply to dana")
     assert acts.ran == [] and "OPENAI_API_KEY" in bar.body.text()
+    bar._dismiss()
+    say("reply to dana")
+    assert bar.pop.isHidden() and bar.done.text().startswith("needs the")     # explained once, then quietly
 
 
 def test_stop_keeps_the_conversation(rig):

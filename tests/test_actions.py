@@ -64,3 +64,23 @@ def test_stopped_request_does_nothing(rig):
     stop = threading.Event()
     stop.set()
     assert "interrupted" in rig.run("open", {"target": "brave"}, stop) and rig.started == []
+
+
+def test_a_guessed_close_asks_and_a_plain_one_does_not(rig, monkeypatch):
+    monkeypatch.setattr(win32, "find_window", lambda n: 7)
+    monkeypatch.setattr(win32, "window_action", lambda a, h=0: rig.started.append((a, h)))
+    assert "declined" in rig.run("window", {"action": "close", "app": "Discord", "guessed": True}) and rig.asked
+    assert rig.run("window", {"action": "close", "app": "Discord"}) == "close Discord" and rig.started == [("close", 7)]
+
+
+def test_press_uses_automation_and_leaves_the_mouse(rig, monkeypatch):
+    el = screen.Element("button", "Library", (0, 0, 40, 20))
+    rig.seen, shown = screen.Snapshot(elements=[el]), []
+    rig.show = lambda rect, label: shown.append((rect, label))
+    monkeypatch.setattr(screen, "live_center", lambda e, s: (20, 10))
+    monkeypatch.setattr(win32, "tap", lambda *a: rig.started.append("mouse"))
+    monkeypatch.setattr(screen, "activate", lambda *a: True)
+    assert rig.run("click", {"id": 0}) == "clicked Library" and rig.started == [] and shown == [((0, 0, 40, 20), "Library")]
+    monkeypatch.setattr(screen, "activate", lambda *a: False)       # offers no way in: borrow the mouse
+    rig.run("click", {"id": 0})
+    assert rig.started == ["mouse"]

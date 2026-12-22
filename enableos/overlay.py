@@ -8,6 +8,8 @@ from PySide6.QtGui import QColor, QFontMetrics, QPainter
 from PySide6.QtWidgets import (QApplication, QFrame, QGraphicsDropShadowEffect, QHBoxLayout, QLabel, QPushButton,
                                QVBoxLayout, QWidget)
 
+from .ghost import Ghost
+
 STYLE = """
 * { font-family: 'Segoe UI Variable Text', 'Segoe UI'; color: #e4e4e7; }
 #card { background: rgba(24, 30, 42, 242); border: 1px solid rgba(255, 255, 255, 28); border-radius: 14px; }
@@ -28,7 +30,7 @@ QPushButton:hover { background: rgba(255, 255, 255, 40); }
 """
 COLOR = {"off": "#71717a", "listening": "#34d399", "working": "#60a5fa", "connecting": "#fbbf24",
          "offline": "#f87171"}
-HINT = {"off": "Click Talk and say what you want", "listening": "Listening", "working": "Working",
+HINT = {"off": "Click Talk to start", "listening": "Listening", "working": "Working",
         "connecting": "Connecting", "offline": "Model offline; simple commands still work"}
 WIDTH, MARGIN = 560, 16
 
@@ -55,7 +57,8 @@ class Overlay(QWidget):
     # Session threads call the lowercase methods below; the signals carry them to the UI thread.
     s_state, s_heard, s_popup, s_ask = Signal(str), Signal(str), Signal(str), Signal(str)
     s_did, s_dismiss, s_level = Signal(str, object), Signal(), Signal(float)
-    toggled, hotkey, heard_request, answered = Signal(), Signal(), Signal(), Signal(bool)
+    s_point = Signal(object, str)
+    toggled, answered = Signal(), Signal(bool)
 
     def __init__(self):
         super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
@@ -119,6 +122,7 @@ class Overlay(QWidget):
         outer.addWidget(card)
         self.pop.hide()
 
+        self.ghost = Ghost()
         self.quiet = QTimer(self)
         self.quiet.setSingleShot(True)
         self.quiet.setInterval(4000)
@@ -128,7 +132,7 @@ class Overlay(QWidget):
         self.fade.timeout.connect(self._dismiss)
         for sig, fn in ((self.s_state, self._state), (self.s_heard, self._heard), (self.s_did, self._did),
                         (self.s_popup, self._popup), (self.s_ask, self._ask), (self.s_dismiss, self._dismiss),
-                        (self.s_level, self._level)):
+                        (self.s_level, self._level), (self.s_point, self.ghost.show)):
             sig.connect(fn)
 
     def showEvent(self, e):
@@ -146,6 +150,7 @@ class Overlay(QWidget):
     def ask(self, text): self.s_ask.emit(text)
     def dismiss(self): self.s_dismiss.emit()
     def level(self, value): self.s_level.emit(value)
+    def point(self, rect, label): self.s_point.emit(rect, label)
 
     # ---- UI thread ----
     @staticmethod

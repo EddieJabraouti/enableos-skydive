@@ -27,13 +27,14 @@ class View(Protocol):
     def ask(self, text: str) -> None: ...
     def dismiss(self) -> None: ...
     def level(self, value: float) -> None: ...
+    def point(self, rect: tuple, label: str) -> None: ...
 
 
 class Session:
-    def __init__(self, catalog, view: View, key: str | None, model: str, actions=None):
+    def __init__(self, catalog, view: View, key: str | None, model: str, actions=None, semantic=None):
         self.view = view
-        self.reflex = Reflex(catalog)
-        self.actions = actions or Actions(catalog, self.confirm)
+        self.reflex = Reflex(catalog, self.visible, lambda name: bool(win32.find_window(name)), semantic)
+        self.actions = actions or Actions(catalog, self.confirm, view.point)
         self.pool = ThreadPoolExecutor(1, thread_name_prefix="hands")      # one at a time, in order
         self.eyes = ThreadPoolExecutor(1, thread_name_prefix="eyes")
         self.brain = Brain(key, model, self.model_call, self.observe, self.say, self.brain_state) if key else None
@@ -44,7 +45,7 @@ class Session:
         self.answer = False
         self.asking = threading.Event()
         self.answered = threading.Event()
-        self.on_request = lambda: None      # called when one whole request, or answer, has been heard
+        self.explained = False
         self.t_end: float | None = None     # when the user stopped talking; None while they still are
 
     # ---- lifecycle ----
@@ -93,6 +94,13 @@ class Session:
             for c in self.reflex.early(text)[len(self.fired):]:
                 self._fire(c)
 
+    def visible(self) -> list[str]:
+        """Names on screen when the user began to speak. Empty while still looking: never block on it."""
+        look = self.look_ahead
+        if not look or not look.done() or look.exception():
+            return []
+        return [e.name for e in look.result().elements]
+
     def is_complete(self, text: str) -> bool:
         t = clean(text)
         if self.asking.is_set():
@@ -106,18 +114,15 @@ class Session:
             self._drop_audio()
             if YES.fullmatch(t) or NO.fullmatch(t):
                 self.reply(bool(YES.fullmatch(t)))
-                self.on_request()
             return
         if STOP.fullmatch(t):
             self._drop_audio()
             self.halt()
-            self.on_request()
             return
         if not t:                       # a cough or a door
             self._drop_audio()
             return
         self._decide(text, None)
-        self.on_request()
 
     def submit(self, text: str) -> None:
         """Text takes the same path as speech."""
@@ -127,7 +132,7 @@ class Session:
 
     def _decide(self, text: str, typed: str | None) -> None:
         self._remember(f"user: {text}")
-        plan = self.reflex.parse(text)
+        plan = self.reflex.understand(text)
         if plan.calls[:len(self.fired)] == self.fired:
             for c in plan.calls[len(self.fired):]:
                 self._fire(c)
@@ -181,7 +186,12 @@ class Session:
         if halted.is_set():
             return
         if not self.brain or not self.brain.ready:
-            self.view.popup("I can't do that one on this PC alone. It needs a working OPENAI_API_KEY.")
+            if self.explained:      # with Talk left on, a popup per stray sentence would be unbearable
+                self.view.did("needs the AI model", None)
+            else:
+                self.explained = True
+                self.view.popup("I didn't understand that as a command I can do on this PC alone. "
+                                "Bigger requests need a working OPENAI_API_KEY.")
             return
         done = [f.result() for f in results]
         # A snapshot from the start of the sentence is current unless we just changed something.

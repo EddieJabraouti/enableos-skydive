@@ -8,30 +8,20 @@ import sys
 DEFAULT_MODEL = "gpt-realtime-2.1-mini"
 
 
-PATIENCE = 8000     # ms to wait for the first word after a click
-
-
 class Mic:
-    """Talk takes one request and closes the microphone. The hotkey keeps it open until pressed again."""
+    """Talk stays on until Stop. The button and the hotkey do the same thing."""
 
     def __init__(self, bar, session, ears):
-        from PySide6.QtCore import QTimer
-        self.bar, self.session, self.ears, self.once = bar, session, ears, True
-        self.idle = QTimer(bar)
-        self.idle.setSingleShot(True)
-        self.idle.timeout.connect(self._idle)
-        bar.toggled.connect(lambda: self.press(once=True))
-        bar.hotkey.connect(lambda: self.press(once=False))
+        self.bar, self.session, self.ears = bar, session, ears
+        bar.toggled.connect(self.press)
         bar.answered.connect(session.reply)
-        bar.heard_request.connect(self._heard)      # crosses from the ears thread to this one
-        session.on_request = bar.heard_request.emit
 
-    def press(self, once: bool) -> None:
+    def press(self) -> None:
         if self.ears.mic:
-            self._close()
+            self.ears.stop()
+            self.bar.set_mic(False)
             self.session.stop()
             return
-        self.once = once
         self.session.start()
         try:
             self.ears.start()
@@ -40,23 +30,6 @@ class Mic:
             self.bar.popup(f"Could not open the microphone: {e}")
             return
         self.bar.set_mic(True)
-        if once:
-            self.idle.start(PATIENCE)
-
-    def _heard(self) -> None:
-        if self.once and self.ears.mic:
-            self._close()       # the request itself keeps running
-
-    def _idle(self) -> None:
-        if self.ears.mic and self.ears.stream is not None:
-            self.idle.start(1000)       # mid-sentence
-        elif self.ears.mic:
-            self._close()
-
-    def _close(self) -> None:
-        self.idle.stop()
-        self.ears.stop()
-        self.bar.set_mic(False)
 
 
 def first_instance() -> bool:
@@ -71,7 +44,7 @@ def first_instance() -> bool:
 def main() -> int:
     ap = argparse.ArgumentParser(prog="enableos", description="Voice control overlay for Windows")
     ap.add_argument("--plan", metavar="TEXT", help="show what the local lane would do with TEXT, without doing it")
-    ap.add_argument("--start", action="store_true", help="start listening immediately, and keep listening")
+    ap.add_argument("--start", action="store_true", help="start listening immediately")
     ap.add_argument("-v", "--verbose", action="store_true", help="log actions and timings to this terminal")
     args = ap.parse_args()
     logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(name)s %(message)s")
@@ -80,7 +53,10 @@ def main() -> int:
     from .catalog import Catalog
     if args.plan:
         from .reflex import Reflex
-        plan = Reflex(Catalog.load()).parse(args.plan)
+        from . import models, win32
+        from .semantic import Semantic
+        plan = Reflex(Catalog.load(), is_open=lambda n: bool(win32.find_window(n)),
+                      semantic=Semantic(models.ensure() / models.MEANING)).understand(args.plan)
         for c in plan.calls:
             print("local:", c.tool, c.kwargs)
         if not plan.complete:
@@ -95,19 +71,21 @@ def main() -> int:
     from . import models
     from .ears import Ears
     from .overlay import Overlay
+    from .semantic import Semantic
     from .session import Keys, Session
     home = models.ensure()
     bar = Overlay()
     session = Session(Catalog.load(), bar, os.environ.get("OPENAI_API_KEY"),
-                      os.environ.get("ENABLEOS_MODEL", DEFAULT_MODEL))
+                      os.environ.get("ENABLEOS_MODEL", DEFAULT_MODEL),
+                      semantic=Semantic(home / models.MEANING))
     ears = Ears(home, session)
 
     mic = Mic(bar, session, ears)
     # The key thread only emits a signal, so the microphone is always handled on the UI thread.
-    Keys(bar.hotkey.emit, session.halt).start()
+    Keys(bar.toggled.emit, session.halt).start()
     bar.show()
     if args.start:
-        mic.press(once=False)
+        mic.press()
     code = app.exec()
     ears.stop()
     return code

@@ -1,15 +1,20 @@
-"""The decider: turns a transcript into actions in well under a millisecond, with no model.
+"""The decider: turns a transcript into actions in a few milliseconds, with no cloud model.
 
-It only claims a clause it understands completely. Anything else is left in `rest` for the
-realtime model, so a miss costs latency and never a wrong action. Everything it can do is
-reversible; risky work always takes the model lane, where confirmations live.
+Three layers, strictest first:
+1. Fixed phrasings: volume, theme, media, shortcuts.
+2. Action + object: a verb, plus a thing that really exists right now (an installed app, an open window,
+   a control on screen). New apps and new screens work without new rules.
+3. Meaning (semantic.py): only for a whole request nothing above understood.
+
+It only claims a clause it understands completely. Anything else is left in `rest` for the realtime
+model. Confirmations are decided in actions.py, whichever lane asks.
 """
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
 
-from .catalog import FOLDERS, SETTINGS, Catalog, words
+from .catalog import FOLDERS, SETTINGS, Catalog, score, words
 
 
 @dataclass(frozen=True)
@@ -77,6 +82,42 @@ FILES = re.compile(rf"{OPEN} (?:the |my )?(?P<g>.+?)(?:'?s)? (?:(?:system|game|i
 TARGET = re.compile(rf"{OPEN} (?:the |my |up )?(?P<t>.+?)(?: (?:app|application|program|game))?")
 
 
+TYPE = re.compile(r"type (?:in )?(?:the words? )?(?P<x>.+)")
+THEN_PRESS = re.compile(r" (?:and|then) (?:press|hit) ")
+PRESS = re.compile(r"(?:press|hit)(?: the)? (?P<k>.+?)(?: keys?)?")
+KEYNAMES = {"control": "ctrl", "escape": "esc", "page down": "pagedown", "page up": "pageup", "windows": "win",
+            "return": "enter", "up arrow": "up", "down arrow": "down", "left arrow": "left", "right arrow": "right"}
+KEYS = {"ctrl", "alt", "shift", "win", "enter", "esc", "tab", "space", "backspace", "delete", "home", "end", "pagedown",
+        "pageup", "up", "down", "left", "right", *(f"f{i}" for i in range(1, 13))}
+ON_WINDOW = re.compile(r"(?P<a>close|quit|exit|kill|minimi[sz]e|hide|maximi[sz]e|restore|full ?screen)(?: down)? "
+                       r"(?:the |my )?(?P<t>.+?)(?: (?:app|window|program))?")
+WINDOW_VERB = {"quit": "close", "exit": "close", "kill": "close", "hide": "minimize", "fullscreen": "maximize"}
+SNAP_APP = re.compile(r"(?:snap|move|put) (?:the |my )?(?P<t>.+?)(?: window)? (?:to |on )?(?:the )?(?P<s>left|right)(?: side)?")
+CLICK = re.compile(r"(?:click|press|tap|hit|select|choose|check|uncheck|tick|untick|toggle|expand)(?: on)? "
+                   r"(?:the |my )?(?P<t>.+?)(?: (?:button|tab|link|icon|menu|checkbox|box|option|item|field))?")
+SHORTCUTS = {
+    "copy": "copy|copy (?:that|this|it)", "paste": "paste|paste (?:that|this|it)(?: here)?", "cut": "cut (?:that|this|it)",
+    "undo": "undo|undo (?:that|this|it)", "redo": "redo|redo (?:that|this|it)", "save": "save|save (?:that|this|it|the file)",
+    "select all": "select (?:all|everything)", "find": "find on (?:this|the) page",
+    "new tab": "(?:open )?(?:a )?new tab", "close tab": "close (?:this|the|that) tab",
+    "reopen tab": "reopen (?:the |that |my )?(?:last )?(?:closed )?tab", "next tab": "next tab",
+    "previous tab": "(?:previous|last) tab", "refresh": "(?:refresh|reload)(?: (?:the|this) page| this| it)?",
+    "back": "go back(?: a page)?", "forward": "go forward(?: a page)?", "zoom in": "zoom in", "zoom out": "zoom out"}
+SHORTCUTS = {k: re.compile(v) for k, v in SHORTCUTS.items()}
+SCREENSHOT = re.compile(r"(?:take|grab|get)(?: me)? a screen ?shot|screen ?shot(?: this| that)?")
+LOCK = re.compile(r"lock (?:the |my |this )?(?:pc|p c|computer|screen|laptop)")
+
+
+def spoken_keys(s: str) -> str | None:
+    """"control shift t" -> "ctrl+shift+t"; None when any word is not a key."""
+    for name, key in KEYNAMES.items():
+        s = re.sub(rf"\b{name}\b", key, s)
+    parts = re.split(r"[ +-]+", s.replace(" plus ", " "))
+    plain = [p for p in parts if p not in KEYS]
+    ok = len(parts) <= 4 and (not plain or (len(plain) == 1 and len(plain[0]) == 1 and len(parts) > 1))
+    return "+".join(parts) if ok else None
+
+
 def clean(text: str) -> str:
     text = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", text)     # the recogniser glues words: "OpenBrave"
     t = re.sub(r"[^a-z0-9.%' -]", " ", text.lower().replace("’", "'"))
@@ -101,23 +142,29 @@ def number(s: str) -> int | None:
 
 
 class Reflex:
-    def __init__(self, catalog: Catalog):
-        self.catalog = catalog
+    """`screen()` gives the names of controls now visible; `is_open(name)` says if such a window exists."""
+
+    def __init__(self, catalog: Catalog, screen=lambda: [], is_open=lambda name: False, semantic=None):
+        self.catalog, self.screen, self.is_open, self.semantic = catalog, screen, is_open, semantic
         self.names = [" ".join(words(e.name)) for e in catalog.entries]
 
     def parse(self, text: str) -> Plan:
         t = clean(text)
         if RETHINK.search(t):
             return Plan(rest=text.strip())
+        self.raw = text
         plan = Plan()
         while t:
-            t = TAIL.sub("", FILLER.sub("", t + " ").strip())
+            t = FILLER.sub("", t + " ").strip()
+            if not t.startswith("type "):       # "thank you" may be part of what to type
+                t = TAIL.sub("", t)
             if not t:
                 break
             # Longest reading first, so a name containing "and" beats splitting on it.
             cuts = [(len(t), len(t))] + [m.span() for m in reversed(list(SEPARATOR.finditer(t)))]
             for end, nxt in cuts:
-                hit = self.clause(TAIL.sub("", t[:end]))
+                part = t[:end]
+                hit = self.clause(part if part.startswith("type ") else TAIL.sub("", part))
                 if hit:
                     plan.calls.append(hit)
                     t = t[nxt:]
@@ -126,6 +173,39 @@ class Reflex:
                 plan.rest = t
                 break
         return plan
+
+    def understand(self, text: str) -> Plan:
+        """`parse`, plus the semantic layer for whatever is left once the user has finished."""
+        plan = self.parse(text)
+        if not plan.rest or not self.semantic or RETHINK.search(clean(text)):
+            return plan
+        # One part at a time, so nothing said is ever dropped: what stays unclear goes to the model.
+        while plan.rest:
+            cut = SEPARATOR.search(plan.rest)
+            c = self.meaning(plan.rest[:cut.start()] if cut else plan.rest)
+            if not c:
+                break
+            after = self.parse(plan.rest[cut.end():]) if cut else Plan()
+            plan = Plan([*plan.calls, c, *after.calls], after.rest)
+        return plan
+
+    def meaning(self, t: str) -> Call | None:
+        t = clean(t)
+        if c := self.semantic.classify(t):
+            return c
+        ws = t.split()
+        for n in range(min(6, len(ws)), 0, -1):         # the longest name wins: "rainbow six siege"
+            for i in range(len(ws) - n + 1):
+                name = " ".join(ws[i:i + n])
+                e = self.catalog.resolve(name, threshold=95) if len(name) > 2 else None
+                if not e:
+                    continue
+                before = [w for w in ws[:i] if w not in ("the", "my", "some")] if i else []
+                c = self.semantic.classify(" ".join([*before, "the app", *ws[i + n:]]), e.name)
+                if c and c.tool == "window":
+                    return c if self.is_open(e.name) else None
+                return c
+        return None
 
     def early(self, partial: str) -> list[Call]:
         """Calls that are already certain mid-sentence, because a separator closed their clause."""
@@ -148,6 +228,44 @@ class Reflex:
         return out
 
     def clause(self, t: str) -> Call | None:
+        return self.fixed(t) or self.on_object(t) or self.target(t)
+
+    def on_object(self, t: str) -> Call | None:
+        """An action verb plus something that exists: an open window, or a control on screen."""
+        if m := TYPE.fullmatch(t):
+            return None if THEN_PRESS.search(t) else call("type_text", text=self.as_said(m["x"]))
+        if (m := PRESS.fullmatch(t)) and (keys := spoken_keys(m["k"])):
+            return call("press_keys", keys=keys)
+        if m := SNAP_APP.fullmatch(t):
+            return call("window", action="snap_" + m["s"], app=m["t"]) if self.is_open(m["t"]) else None
+        if (m := ON_WINDOW.fullmatch(t)) and self.is_open(m["t"]):
+            verb = m["a"].replace(" ", "").replace("ise", "ize")
+            return call("window", action=WINDOW_VERB.get(verb, verb), app=m["t"])
+        if m := CLICK.fullmatch(t):
+            return self.control(m["t"])
+        return None
+
+    def control(self, name: str) -> Call | None:
+        """The one control on screen with that name. Two equal matches is a question, not an answer."""
+        ranked = sorted({(score(name, n), n) for n in self.screen() if len(words(n)) <= len(words(name)) + 3}, reverse=True)
+        if not ranked or ranked[0][0] < 93 or (len(ranked) > 1 and ranked[0][0] - ranked[1][0] < 1):
+            return None
+        return call("click_named", name=ranked[0][1])
+
+    def as_said(self, text: str) -> str:
+        """Dictation keeps the capitals and punctuation that matching throws away."""
+        body = r"[^\w']+".join(re.escape(w) for w in text.split())
+        m = re.search(body, self.raw.replace("’", "'"), re.I)
+        return m[0] if m else text
+
+    def fixed(self, t: str) -> Call | None:
+        for name, rx in SHORTCUTS.items():
+            if rx.fullmatch(t):
+                return call("shortcut", name=name)
+        if SCREENSHOT.fullmatch(t):
+            return call("screenshot")
+        if LOCK.fullmatch(t):
+            return call("lock")
         if m := THEME.fullmatch(t):
             if m["noun"] or (m["verb"] and m["verb"] != "go"):
                 off = "off" in (m["onoff"] or "") + (m["tail"] or "")
@@ -174,7 +292,7 @@ class Reflex:
             return call("web_search", query=m["q"])
         if m := SITE.fullmatch(t):
             return call("open", target=f"https://{m['s'].replace(' ', '')}.{m['t']}")
-        return self.target(t)
+        return None
 
     def target(self, t: str) -> Call | None:
         m = TARGET.fullmatch(t)
@@ -191,4 +309,5 @@ class Reflex:
             return call("open_game_files", game=g.name)
         if e := self.catalog.resolve(name):
             return call("open", target=e.name)
-        return None
+        name = re.sub(r" (?:tab|page|button|section|menu)$", "", name)
+        return self.control(name)       # "go to library" inside an app that is already open

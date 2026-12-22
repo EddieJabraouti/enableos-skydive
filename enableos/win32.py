@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import ctypes
-import math
 import os
 import re
 import threading
@@ -10,8 +9,15 @@ import time
 import winreg
 from ctypes import wintypes as w
 
+from .catalog import squash
+
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+advapi32.OpenProcessToken.argtypes = [w.HANDLE, w.DWORD, ctypes.POINTER(w.HANDLE)]
+advapi32.GetTokenInformation.argtypes = [w.HANDLE, ctypes.c_int, ctypes.c_void_p, w.DWORD, ctypes.c_void_p]
+user32.WindowFromPoint.argtypes = [w.POINT]
+user32.WindowFromPoint.restype = w.HWND
 user32.GetForegroundWindow.restype = w.HWND
 user32.GetShellWindow.restype = w.HWND
 user32.MonitorFromWindow.restype = w.HANDLE
@@ -29,7 +35,7 @@ user32.GetWindowThreadProcessId.argtypes = [w.HWND, ctypes.POINTER(w.DWORD)]
 
 
 class Interrupted(Exception):
-    """The user took over: moved the mouse, pressed Esc twice, or said stop."""
+    """The user took over: pressed Esc twice, pressed Stop, or said stop."""
 
 
 # ---- input ---------------------------------------------------------------
@@ -117,35 +123,53 @@ def cursor() -> tuple[int, int]:
     return p.x, p.y
 
 
-def glide(x: int, y: int, stop: threading.Event) -> None:
-    """Visible but quick cursor travel (80-180 ms). If the user moves the mouse, they win."""
-    x0, y0 = cursor()
-    dist = math.hypot(x - x0, y - y0)
-    steps = max(1, int(min(0.18, 0.08 + dist / 20000) / 0.008))
-    for i in range(1, steps + 1):
-        t = 1 - (1 - i / steps) ** 3
-        px, py = round(x0 + (x - x0) * t), round(y0 + (y - y0) * t)
-        user32.SetCursorPos(px, py)
-        placed = cursor()       # Windows clamps to the visible desktop
-        time.sleep(0.008)
-        cx, cy = cursor()
-        if stop.is_set() or abs(cx - placed[0]) + abs(cy - placed[1]) > 12:
-            raise Interrupted
-
-
 def click(button: str = "left", count: int = 1) -> None:
     down, up = {"left": (2, 4), "right": (8, 16), "middle": (32, 64)}[button]
     _send([INPUT(0, _U(mi=_MI(0, 0, 0, f, 0, 0))) for _ in range(count) for f in (down, up)])
+
+
+def tap(x: int, y: int, button: str = "left", count: int = 1) -> None:
+    """A real click for things automation cannot press. The mouse is back where it was in ~30 ms."""
+    hit = user32.WindowFromPoint(w.POINT(x, y))
+    if hit and is_mine(hit):
+        raise RuntimeError("the EnableOS bar is covering that spot")
+    home = cursor()
+    user32.SetCursorPos(x, y)
+    try:
+        click(button, count)
+        time.sleep(0.03)
+    finally:
+        user32.SetCursorPos(*home)
 
 
 def wheel(notches: int) -> None:
     _send([INPUT(0, _U(mi=_MI(0, 0, (notches * 120) & 0xFFFFFFFF, 0x0800, 0, 0)))])
 
 
+def scroll(notches: int) -> None:
+    """The wheel goes to whatever is under the mouse, so visit the active window if it is elsewhere."""
+    r, (x, y) = w.RECT(), cursor()
+    user32.GetWindowRect(w.HWND(foreground()), ctypes.byref(r))
+    if r.left <= x < r.right and r.top <= y < r.bottom:
+        return wheel(notches)
+    user32.SetCursorPos((r.left + r.right) // 2, (r.top + r.bottom) // 2)
+    try:
+        wheel(notches)
+        time.sleep(0.03)
+    finally:
+        user32.SetCursorPos(x, y)
+
+
 # ---- windows -------------------------------------------------------------
 def title(hwnd) -> str:
     buf = ctypes.create_unicode_buffer(user32.GetWindowTextLengthW(hwnd) + 1)
     user32.GetWindowTextW(hwnd, buf, len(buf))
+    return buf.value
+
+
+def class_name(hwnd) -> str:
+    buf = ctypes.create_unicode_buffer(256)
+    user32.GetClassNameW(w.HWND(hwnd), buf, 256)
     return buf.value
 
 
@@ -161,6 +185,39 @@ def exe(hwnd) -> str:
         return os.path.basename(buf.value).lower() if ok else ""
     finally:
         kernel32.CloseHandle(h)
+
+
+def elevated(hwnd) -> bool:
+    """True when the window belongs to an administrator app and we are not one: Windows then
+    ignores everything we send it."""
+    if ctypes.windll.shell32.IsUserAnAdmin():
+        return False
+    pid = w.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    h = kernel32.OpenProcess(0x1000, False, pid.value)
+    if not h:
+        return True
+    token = w.HANDLE()
+    try:
+        if not advapi32.OpenProcessToken(h, 0x0008, ctypes.byref(token)):
+            return True
+        value, size = w.DWORD(), w.DWORD()
+        advapi32.GetTokenInformation(token, 20, ctypes.byref(value), 4, ctypes.byref(size))
+        return bool(value.value)
+    finally:
+        if token:
+            kernel32.CloseHandle(token)
+        kernel32.CloseHandle(h)
+
+
+def find_window(name: str) -> int:
+    """The topmost open window of an app, by program name or the app name at the end of its title."""
+    want = squash(name)
+    for h in windows():
+        t = title(h)
+        if want and want in (squash(exe(h).removesuffix(".exe")), squash(t), squash(re.split(r" [-–—|] ", t)[-1])):
+            return h
+    return 0
 
 
 def is_mine(hwnd) -> bool:
@@ -200,14 +257,17 @@ def focus(hwnd) -> bool:
     return foreground() == hwnd
 
 
-def window_action(action: str) -> None:
+def window_action(action: str, hwnd: int = 0) -> None:
+    """Acts on `hwnd`, or on the active window."""
     if action == "show_desktop":
         return press("win+d")
-    if action.startswith("snap_"):
-        return press("win+" + action[5:])
-    h = foreground()
+    h = hwnd or foreground()
     if not h or h == user32.GetShellWindow() or is_mine(h):
         raise RuntimeError("no window is active")
+    if action.startswith("snap_"):
+        if h != foreground() and not focus(h):
+            raise RuntimeError("Windows would not bring that window to the front")
+        return press("win+" + action[5:])
     if action == "close":
         user32.PostMessageW(h, 0x0010, 0, 0)    # WM_CLOSE: the app can still ask to save
     else:

@@ -5,7 +5,7 @@ description = "Voice control overlay for Windows: a local reflex lane plus a rea
 requires-python = ">=3.12"
 license = "AGPL-3.0-only"
 dependencies = [
-  "comtypes>=1.4", "mss>=10.2", "numpy>=2", "pillow>=11", "pycaw>=20240210",
+  "comtypes>=1.4", "mss>=10.2", "numpy>=2", "onnxruntime>=1.20", "pillow>=11", "pycaw>=20240210",
   "PySide6-Essentials>=6.8", "rapidfuzz>=3.10", "sherpa-onnx>=2.0",
   "sounddevice>=0.5", "websockets>=14",
   "winrt-runtime>=3", "winrt-Windows.Foundation>=3", "winrt-Windows.Foundation.Collections>=3",

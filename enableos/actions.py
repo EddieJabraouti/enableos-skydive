@@ -14,7 +14,7 @@ from typing import Callable
 from urllib.parse import quote_plus, urlparse
 
 from . import screen, win32
-from .catalog import FOLDERS, SETTINGS, Catalog, squash
+from .catalog import FOLDERS, SETTINGS, Catalog
 
 RISKY_NAME = re.compile(
     r"\b(?:send|delete|remove|erase|discard|empty|format|uninstall|reset|buy|pay|purchase|checkout|check out|"
@@ -45,16 +45,17 @@ TOOLS = [
     _tool("set_volume", "System volume. Give exactly one of level (0-100), change, or mute.", (),
           level=I, change=I, mute={"type": "boolean"}),
     _tool("media", "Media playback.", ("action",), action=_enum("play_pause", "next", "previous")),
-    _tool("window", "Act on the active window.", ("action",), action=_enum(
-        "minimize", "maximize", "restore", "close", "snap_left", "snap_right", "show_desktop")),
+    _tool("window", "Act on a window: the active one, or the one belonging to app.", ("action",), action=_enum(
+        "minimize", "maximize", "restore", "close", "snap_left", "snap_right", "show_desktop"), app=S),
     _tool("focus_window", "Bring an already open window to the front by part of its title.", ("title",), title=S),
     _tool("press_keys", "Press a key or combination such as ctrl+t, enter, alt+left.", ("keys",), keys=S),
-    _tool("type_text", "Type into the focused field.", ("text",), text=S),
-    _tool("click", "Click an item by its [number] in the latest <screen>.", ("id",), id=I,
-          button=_enum("left", "right"), double={"type": "boolean"}),
+    _tool("type_text", "Type into the focused field, or into the field with this [number].", ("text",), text=S, id=I),
+    _tool("click", "Click an item by its [number] in the latest <screen>. It is pressed directly, without the mouse. "
+          "Set mouse=true only to retry when nothing changed.", ("id",), id=I,
+          button=_enum("left", "right"), double={"type": "boolean"}, mouse={"type": "boolean"}),
     _tool("click_at", "Click a pixel in the latest look image. Only when the control is not in <screen>.",
           ("x", "y"), x=I, y=I, double={"type": "boolean"}),
-    _tool("scroll", "Scroll at the cursor.", ("direction",), direction=_enum("up", "down"), amount=I),
+    _tool("scroll", "Scroll the active window.", ("direction",), direction=_enum("up", "down"), amount=I),
     _tool("wait", "Wait for something to load, then get a fresh <screen>.", ("seconds",), seconds={"type": "number"}),
     _tool("look", "Get a screenshot. Slow: use only if <screen> does not have what you need."),
     _tool("run_powershell", "Last resort for system tasks no other tool covers. The user must approve it.",
@@ -62,8 +63,18 @@ TOOLS = [
 ]
 
 
+# Said outright by the user and easy to take back, so these skip the key confirmations above.
+SHORTCUTS = {"copy": "ctrl+c", "paste": "ctrl+v", "cut": "ctrl+x", "undo": "ctrl+z", "redo": "ctrl+y", "save": "ctrl+s",
+             "select all": "ctrl+a", "find": "ctrl+f", "new tab": "ctrl+t", "close tab": "ctrl+w",
+             "reopen tab": "ctrl+shift+t", "next tab": "ctrl+tab", "previous tab": "ctrl+shift+tab", "refresh": "f5",
+             "back": "alt+left", "forward": "alt+right", "zoom in": "ctrl+=", "zoom out": "ctrl+-"}
+
+
 class Actions:
-    def __init__(self, catalog: Catalog, confirm: Callable[[str], bool]):
+    def __init__(self, catalog: Catalog, confirm: Callable[[str], bool],
+                 show: Callable[[tuple, str], None] = lambda rect, label: None):
+        self.show = show                     # draws the agent's cursor; never waited for
+        self.named: tuple[screen.Snapshot, screen.Element] | None = None
         self.catalog = catalog
         self.confirm = confirm
         self.stop = threading.Event()
@@ -74,6 +85,7 @@ class Actions:
         """Runs one action and always returns a line of text; failures start with 'error'.
         `stop` belongs to the request that asked, so old queued work dies with its request."""
         self.stop = stop or self.stop
+        self.named = None
         args = {k: v for k, v in args.items() if k != "final" and v is not None}
         fn = getattr(self, "do_" + tool, None)
         try:
@@ -98,6 +110,11 @@ class Actions:
             return f"Run this command?\n{a.get('command', '')}"
         if tool == "click":
             el = self._element(a["id"])
+            return f'Click "{el.name}"?' if RISKY_NAME.search(el.name) else None
+        if tool == "window" and a.get("guessed"):      # inferred from meaning, and closing can lose your place
+            return f"Close {a['app']}?"
+        if tool == "click_named":
+            el = self._find(a["name"])
             return f'Click "{el.name}"?' if RISKY_NAME.search(el.name) else None
         if tool == "click_at":
             name = screen.name_at(*self._pixel(a["x"], a["y"]))
@@ -133,12 +150,9 @@ class Actions:
         if not e:
             near = [x.name for _, x in self.catalog.rank(t)[:5]]
             raise ValueError(f"no app called '{t}'" + (f"; closest: {', '.join(near)}" if near else ""))
-        if e.kind == "app":
-            for h in win32.windows():
-                stem = win32.exe(h).removesuffix(".exe")
-                if squash(win32.title(h)) == squash(e.name) or squash(stem) == squash(e.name):
-                    win32.focus(h)
-                    return f"switched to {e.name}"
+        if e.kind == "app" and (h := win32.find_window(e.name)):
+            win32.focus(h)
+            return f"switched to {e.name}"
         uri = e.launch if re.match(r"^[a-z]+://", e.launch) else "shell:AppsFolder\\" + e.launch
         return self._start(uri, e.name)
 
@@ -171,9 +185,24 @@ class Actions:
         win32.press(action)
         return action.replace("_", "/")
 
-    def do_window(self, action: str) -> str:
-        win32.window_action(action)
-        return action.replace("_", " ")
+    def do_window(self, action: str, app: str = "", guessed: bool = False) -> str:
+        h = win32.find_window(app) if app else 0
+        if app and not h:
+            raise ValueError(f"{app} has no open window")
+        win32.window_action(action, h)
+        return f"{action.replace('_', ' ')} {app}".strip()
+
+    def do_shortcut(self, name: str) -> str:
+        win32.press(SHORTCUTS[name])
+        return name
+
+    def do_screenshot(self) -> str:
+        win32.press("win+printscreen")
+        return "screenshot saved to Pictures"
+
+    def do_lock(self) -> str:
+        win32.user32.LockWorkStation()
+        return "locked"
 
     def do_focus_window(self, title: str) -> str:
         for h in win32.windows():
@@ -186,25 +215,54 @@ class Actions:
         win32.press(keys)
         return f"pressed {keys}"
 
-    def do_type_text(self, text: str) -> str:
+    def do_type_text(self, text: str, id: int | None = None) -> str:
+        if id is not None:
+            el = self._element(id)
+            self.show(el.rect, "typing")
+            if not screen.activate(el):
+                win32.tap(*screen.live_center(el, self.seen))
         win32.type_text(text, self.stop)
         return "typed"
 
-    def do_click(self, id: int, button: str = "left", double: bool = False) -> str:
-        el = self._element(id)
-        self._click(*screen.live_center(el, self.seen), button, double)
+    def do_click(self, id: int, button: str = "left", double: bool = False, mouse: bool = False) -> str:
+        return self._press(self._element(id), self.seen, button, double, mouse)
+
+    def do_click_named(self, name: str) -> str:
+        """Used by the local lane, which names what it saw instead of numbering it."""
+        el = self._find(name)
+        snap = self.named[0]
+        self.named = None
+        return self._press(el, snap)
+
+    def _press(self, el, snap, button="left", double=False, mouse=False) -> str:
+        if snap.locked:
+            raise RuntimeError("that app runs as administrator, so Windows will not let me control it")
+        x, y = screen.live_center(el, snap)
+        w, h = (el.rect[2] - el.rect[0]) // 2, (el.rect[3] - el.rect[1]) // 2
+        self.show((x - w, y - h, x + w, y + h), el.name)
+        if mouse or button != "left" or not screen.activate(el, double, snap.exe == "explorer.exe"):
+            win32.tap(x, y, button, 2 if double else 1)
         return f"clicked {el.name}"
 
+    def _find(self, name: str) -> screen.Element:
+        """Looks again right before acting, and settles on one item for both the check and the click."""
+        if self.named and self.named[1].name == name:
+            return self.named[1]
+        snap = screen.snapshot()
+        found = [e for e in snap.elements if e.name == name]
+        if len(found) != 1:
+            raise ValueError(f'"{name}" is {"no longer" if not found else "more than once"} on screen')
+        self.named = snap, found[0]
+        return found[0]
+
     def do_click_at(self, x: int, y: int, double: bool = False) -> str:
-        self._click(*self._pixel(x, y), "left", double)
+        px, py = self._pixel(x, y)
+        self.show((px, py, px, py), "")
+        win32.tap(px, py, "left", 2 if double else 1)
         return "clicked"
 
-    def _click(self, x, y, button, double) -> None:
-        win32.glide(x, y, self.stop)
-        win32.click(button, 2 if double else 1)
-
     def do_scroll(self, direction: str, amount: int = 6) -> str:
-        win32.wheel(max(1, min(50, amount)) * (1 if direction == "up" else -1))
+        win32.scroll(max(1, min(50, amount)) * (1 if direction == "up" else -1))
         return f"scrolled {direction}"
 
     def do_wait(self, seconds: float) -> str:
