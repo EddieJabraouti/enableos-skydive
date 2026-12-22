@@ -1,0 +1,240 @@
+"""Thin Win32 layer: input injection, windows, theme and volume."""
+from __future__ import annotations
+
+import ctypes
+import math
+import os
+import re
+import threading
+import time
+import winreg
+from ctypes import wintypes as w
+
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+user32.GetForegroundWindow.restype = w.HWND
+user32.GetShellWindow.restype = w.HWND
+user32.MonitorFromWindow.restype = w.HANDLE
+user32.MonitorFromWindow.argtypes = [w.HWND, w.DWORD]
+user32.SendMessageTimeoutW.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPCWSTR, w.UINT, w.UINT, ctypes.c_void_p]
+user32.PostMessageW.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPARAM]
+kernel32.OpenProcess.restype = w.HANDLE
+kernel32.QueryFullProcessImageNameW.argtypes = [w.HANDLE, w.DWORD, w.LPWSTR, ctypes.POINTER(w.DWORD)]
+kernel32.CloseHandle.argtypes = [w.HANDLE]
+for _f in ("IsWindowVisible", "IsIconic", "SetForegroundWindow", "GetWindowTextLengthW"):
+    getattr(user32, _f).argtypes = [w.HWND]
+user32.ShowWindow.argtypes = [w.HWND, ctypes.c_int]
+user32.GetWindowTextW.argtypes = [w.HWND, w.LPWSTR, ctypes.c_int]
+user32.GetWindowThreadProcessId.argtypes = [w.HWND, ctypes.POINTER(w.DWORD)]
+
+
+class Interrupted(Exception):
+    """The user took over: moved the mouse, pressed Esc twice, or said stop."""
+
+
+# ---- input ---------------------------------------------------------------
+class _KI(ctypes.Structure):
+    _fields_ = [("vk", w.WORD), ("scan", w.WORD), ("flags", w.DWORD), ("time", w.DWORD), ("extra", ctypes.c_size_t)]
+
+
+class _MI(ctypes.Structure):
+    _fields_ = [("dx", w.LONG), ("dy", w.LONG), ("data", w.DWORD), ("flags", w.DWORD), ("time", w.DWORD),
+                ("extra", ctypes.c_size_t)]
+
+
+class _U(ctypes.Union):
+    _fields_ = [("ki", _KI), ("mi", _MI)]
+
+
+class INPUT(ctypes.Structure):
+    _fields_ = [("type", w.DWORD), ("u", _U)]
+
+
+KEYUP, UNICODE, EXTENDED = 2, 4, 1
+VK = {"ctrl": 0x11, "control": 0x11, "shift": 0x10, "alt": 0x12, "win": 0x5B, "windows": 0x5B, "enter": 0x0D,
+      "return": 0x0D, "tab": 9, "esc": 0x1B, "escape": 0x1B, "space": 0x20, "backspace": 8, "delete": 0x2E,
+      "del": 0x2E, "insert": 0x2D, "home": 0x24, "end": 0x23, "pageup": 0x21, "pagedown": 0x22, "left": 0x25,
+      "up": 0x26, "right": 0x27, "down": 0x28, "printscreen": 0x2C, "play_pause": 0xB3, "next": 0xB0,
+      "previous": 0xB1, **{f"f{i}": 0x6F + i for i in range(1, 25)}}
+_EXT = {0x5B, 0x2E, 0x2D, 0x24, 0x23, 0x21, 0x22, 0x25, 0x26, 0x27, 0x28, 0xB3, 0xB0, 0xB1}
+last_injected_esc = 0.0
+
+
+def _send(events: list[INPUT]) -> None:
+    arr = (INPUT * len(events))(*events)
+    if user32.SendInput(len(events), arr, ctypes.sizeof(INPUT)) != len(events):
+        raise RuntimeError("Windows blocked the input (the target app may be running as administrator)")
+
+
+def _key(vk: int, up: bool = False) -> INPUT:
+    flags = (KEYUP if up else 0) | (EXTENDED if vk in _EXT else 0)
+    return INPUT(1, _U(ki=_KI(vk, user32.MapVirtualKeyW(vk, 0), flags, 0, 0)))
+
+
+def parse_combo(combo: str) -> list[int]:
+    codes = []
+    for part in combo.lower().replace(" ", "").split("+"):
+        if part in VK:
+            codes.append(VK[part])
+        elif len(part) == 1 and (scan := user32.VkKeyScanW(ord(part))) != -1:
+            codes.append(scan & 0xFF)
+        else:
+            raise ValueError(f"unknown key '{part}'")
+    return codes
+
+
+def press(combo: str) -> None:
+    global last_injected_esc
+    codes = parse_combo(combo)
+    if 0x1B in codes:
+        last_injected_esc = time.monotonic()
+    _send([_key(c) for c in codes] + [_key(c, True) for c in reversed(codes)])
+
+
+def type_text(text: str, stop: threading.Event) -> None:
+    # Emoji go alone, with a pause either side: some apps let them overtake text still in the queue.
+    for part in re.findall(r"[^\U00010000-\U0010ffff]{1,16}|[\U00010000-\U0010ffff]", text):
+        if stop.is_set():
+            raise Interrupted
+        emoji = ord(part[0]) > 0xFFFF
+        if emoji:
+            time.sleep(0.03)
+        ev = []
+        for ch in part:
+            if ch == "\n":     # a line break, never a bare Enter: Enter can send or run things
+                ev += [_key(0x10), _key(0x0D), _key(0x0D, True), _key(0x10, True)]
+                continue
+            units = ch.encode("utf-16-le")
+            codes = [int.from_bytes(units[j:j + 2], "little") for j in range(0, len(units), 2)]
+            ev += [INPUT(1, _U(ki=_KI(0, c, UNICODE | up, 0, 0))) for up in (0, KEYUP) for c in codes]
+        _send(ev)
+        time.sleep(0.03 if emoji else 0.004)
+
+
+def cursor() -> tuple[int, int]:
+    p = w.POINT()
+    user32.GetCursorPos(ctypes.byref(p))
+    return p.x, p.y
+
+
+def glide(x: int, y: int, stop: threading.Event) -> None:
+    """Visible but quick cursor travel (80-180 ms). If the user moves the mouse, they win."""
+    x0, y0 = cursor()
+    dist = math.hypot(x - x0, y - y0)
+    steps = max(1, int(min(0.18, 0.08 + dist / 20000) / 0.008))
+    for i in range(1, steps + 1):
+        t = 1 - (1 - i / steps) ** 3
+        px, py = round(x0 + (x - x0) * t), round(y0 + (y - y0) * t)
+        user32.SetCursorPos(px, py)
+        placed = cursor()       # Windows clamps to the visible desktop
+        time.sleep(0.008)
+        cx, cy = cursor()
+        if stop.is_set() or abs(cx - placed[0]) + abs(cy - placed[1]) > 12:
+            raise Interrupted
+
+
+def click(button: str = "left", count: int = 1) -> None:
+    down, up = {"left": (2, 4), "right": (8, 16), "middle": (32, 64)}[button]
+    _send([INPUT(0, _U(mi=_MI(0, 0, 0, f, 0, 0))) for _ in range(count) for f in (down, up)])
+
+
+def wheel(notches: int) -> None:
+    _send([INPUT(0, _U(mi=_MI(0, 0, (notches * 120) & 0xFFFFFFFF, 0x0800, 0, 0)))])
+
+
+# ---- windows -------------------------------------------------------------
+def title(hwnd) -> str:
+    buf = ctypes.create_unicode_buffer(user32.GetWindowTextLengthW(hwnd) + 1)
+    user32.GetWindowTextW(hwnd, buf, len(buf))
+    return buf.value
+
+
+def exe(hwnd) -> str:
+    pid = w.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    h = kernel32.OpenProcess(0x1000, False, pid.value)
+    if not h:
+        return ""
+    try:
+        buf, n = ctypes.create_unicode_buffer(1024), w.DWORD(1024)
+        ok = kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(n))
+        return os.path.basename(buf.value).lower() if ok else ""
+    finally:
+        kernel32.CloseHandle(h)
+
+
+def is_mine(hwnd) -> bool:
+    pid = w.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    return pid.value == os.getpid()
+
+
+def windows() -> list[int]:
+    out = []
+
+    @ctypes.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
+    def cb(h, _):
+        if user32.IsWindowVisible(h) and user32.GetWindowTextLengthW(h) and not cloaked(h) and not is_mine(h):
+            out.append(h)
+        return True
+    user32.EnumWindows(cb, 0)
+    return out
+
+
+def cloaked(hwnd) -> bool:
+    v = w.DWORD()
+    ctypes.windll.dwmapi.DwmGetWindowAttribute(w.HWND(hwnd), 14, ctypes.byref(v), 4)
+    return bool(v.value)
+
+
+def foreground() -> int:
+    return user32.GetForegroundWindow() or 0
+
+
+def focus(hwnd) -> bool:
+    if user32.IsIconic(hwnd):
+        user32.ShowWindow(hwnd, 9)
+    # Windows only lets the process that last received input change the foreground window.
+    _send([_key(0x87), _key(0x87, True)])       # F24: counts as input, does nothing
+    user32.SetForegroundWindow(hwnd)
+    return foreground() == hwnd
+
+
+def window_action(action: str) -> None:
+    if action == "show_desktop":
+        return press("win+d")
+    if action.startswith("snap_"):
+        return press("win+" + action[5:])
+    h = foreground()
+    if not h or h == user32.GetShellWindow() or is_mine(h):
+        raise RuntimeError("no window is active")
+    if action == "close":
+        user32.PostMessageW(h, 0x0010, 0, 0)    # WM_CLOSE: the app can still ask to save
+    else:
+        user32.ShowWindow(h, {"minimize": 6, "maximize": 3, "restore": 9}[action])
+
+
+# ---- system --------------------------------------------------------------
+def set_theme(mode: str) -> None:
+    light = int(mode == "light")
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER,
+                          r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize") as k:
+        for name in ("AppsUseLightTheme", "SystemUsesLightTheme"):
+            winreg.SetValueEx(k, name, 0, winreg.REG_DWORD, light)
+    # Runs apart: a hung app would otherwise hold up the next action.
+    threading.Thread(target=lambda: user32.SendMessageTimeoutW(
+        w.HWND(0xFFFF), 0x001A, 0, "ImmersiveColorSet", 2, 200, None), daemon=True).start()
+
+
+def set_volume(level: int | None = None, change: int | None = None, mute: bool | None = None) -> str:
+    from pycaw.pycaw import AudioUtilities
+    vol = AudioUtilities.GetSpeakers().EndpointVolume
+    if mute is not None:
+        vol.SetMute(int(mute), None)
+        return "muted" if mute else "unmuted"
+    now = round(vol.GetMasterVolumeLevelScalar() * 100)
+    new = max(0, min(100, level if level is not None else now + (change or 0)))
+    vol.SetMasterVolumeLevelScalar(new / 100, None)
+    if new:
+        vol.SetMute(0, None)
+    return f"volume {new}%"
