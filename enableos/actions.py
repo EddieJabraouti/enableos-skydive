@@ -14,13 +14,14 @@ import time
 from typing import Callable
 from urllib.parse import quote_plus, urlparse
 
-from . import screen, win32
+from . import media, places, screen, win32
 from .catalog import FOLDERS, SETTINGS, Catalog
 
 RISKY_NAME = re.compile(
     r"\b(?:send|delete|remove|erase|discard|empty|format|uninstall|reset|buy|pay|purchase|checkout|check out|"
     r"place order|order now|subscribe|transfer|submit|post|publish|tweet|reply|share|sign out|log out|shut ?down|"
     r"restart|allow|accept|agree|run|install|yes|confirm)\b", re.I)
+CLOSE_TAB = re.compile(r"^close tab\b", re.I)      # the same as ctrl+w, which asks too
 MONEY = re.compile(r"[$€£]\s?\d|\d[.,]\d\d\s?(?:€|usd|eur|gbp)|\bpurchase|\bcheck ?out\b|\bpay\b|\brobux\b", re.I)
 RISKY_KEYS = {"delete", "shift+delete", "ctrl+enter", "alt+f4", "alt+s", "ctrl+w", "ctrl+d", "ctrl+shift+enter"}
 # In these apps Enter sends a message or runs a command.
@@ -35,6 +36,14 @@ def _tool(name: str, description: str, required: tuple = (), **props) -> dict:
             "parameters": {"type": "object", "properties": props, "required": [*required, "final"]}}
 
 
+# Where a site shows its results, so searching is one step instead of finding the box, typing and waiting.
+SITES = {"youtube": "https://www.youtube.com/results?search_query={}", "google": "https://www.google.com/search?q={}",
+         "google maps": "https://www.google.com/maps/search/{}", "google images": "https://www.google.com/search?udm=2&q={}",
+         "amazon": "https://www.amazon.com/s?k={}", "reddit": "https://www.reddit.com/search/?q={}", "ebay": "https://www.ebay.com/sch/i.html?_nkw={}",
+         "wikipedia": "https://en.wikipedia.org/w/index.php?search={}", "github": "https://github.com/search?q={}",
+         "twitch": "https://www.twitch.tv/search?term={}", "spotify": "https://open.spotify.com/search/{}", "netflix": "https://www.netflix.com/search?q={}",
+         "x": "https://x.com/search?q={}", "twitter": "https://x.com/search?q={}", "tiktok": "https://www.tiktok.com/search?q={}"}
+
 S, I = {"type": "string"}, {"type": "integer"}
 _enum = lambda *v: {"type": "string", "enum": list(v)}
 TOOLS = [
@@ -42,11 +51,15 @@ TOOLS = [
           "('bluetooth settings'), an existing folder path, or an https URL. Always prefer this to clicking.",
           ("target",), target=S),
     _tool("open_game_files", "Open the install folder ('system files') of an installed Steam game.", ("game",), game=S),
-    _tool("web_search", "Search the web in the default browser.", ("query",), query=S),
+    _tool("web_search", "Search the web, or one site: opens its results page in a new tab.", ("query",), query=S,
+          site={"type": "string", "description": "such as youtube, amazon, reddit, google maps. Leave out for the whole web"}),
     _tool("set_theme", "Windows dark or light mode.", ("mode",), mode=_enum("dark", "light")),
     _tool("set_volume", "System volume. Give exactly one of level (0-100), change, or mute.", (),
           level=I, change=I, mute={"type": "boolean"}),
-    _tool("media", "Media playback.", ("action",), action=_enum("play_pause", "next", "previous")),
+    _tool("media", "Control what is already loaded in a player, in any app or browser tab: restart plays it from the beginning, jump "
+          "moves by seconds. Not for finding something to play.", ("action",),
+          action=_enum("play", "pause", "next", "previous", "restart", "jump"),
+          seconds={"type": "number", "description": "jump: such as 30, or -10 to go back"}),
     _tool("window", "Act on a window: the active one, or the one belonging to app.", ("action",), action=_enum(
         "minimize", "maximize", "restore", "close", "snap_left", "snap_right", "show_desktop"), app=S),
     _tool("focus_window", "Bring an already open window to the front by part of its title.", ("title",), title=S),
@@ -55,9 +68,10 @@ TOOLS = [
     _tool("click", "Click an item by its [number] in the latest <screen>. It is pressed directly, without the mouse. "
           "Set mouse=true only to retry when nothing changed.", ("id",), id=I,
           button=_enum("left", "right"), double={"type": "boolean"}, mouse={"type": "boolean"}),
-    _tool("start_task", "Hand over a long, many-step or visual job: play a game, go through a list, use an app that shows no "
-          "controls. It sees the screen and carries on until the job is done. Call it alone.", ("goal", "done_when"),
-          goal={"type": "string", "description": "The whole job, with everything the user said about it"},
+    _tool("start_task", "Does anything inside an app or page, from one click to a long job: it sees the screen, clicks, types and "
+          "carries on until it is done. Call it alone.", ("goal", "done_when"),
+          goal={"type": "string", "description": "What they asked, complete, in their words. Put the name of what they mean where they said "
+                "it, that or the first one, if <screen> or <now> tells you, and spell names as you heard them or as the screen has them. Never put a different name in place of the one they said, and add no steps, places or explanations of your own: \"open settings\" stays \"open settings\""},
           done_when={"type": "string", "description": "What will be visible when it is really finished"}),
     _tool("watch_user", "The user wants to show you how something is done, or wants you to watch them do or play something. "
           "Call it alone; the app then watches until they say done."),
@@ -67,6 +81,11 @@ TOOLS = [
     _tool("run_powershell", "Last resort for system tasks no other tool covers. The user must approve it.",
           ("command",), command=S),
 ]
+
+
+# The model that hears the user is quick but cannot be trusted to press things: it picks the way, and start_task has the hands.
+HANDS = {"click", "type_text", "press_keys", "look", "wait"}
+ROUTER = [t for t in TOOLS if t["name"] not in HANDS]
 
 
 # Said outright by the user and easy to take back, so these skip the key confirmations above.
@@ -128,7 +147,7 @@ class Actions:
             return f"Run this command?\n{a.get('command', '')}"
         if tool == "click":
             el = self._element(a["id"])
-            return f'Click "{el.name}"?' if RISKY_NAME.search(el.name) else None
+            return f'Click "{el.name}"?' if RISKY_NAME.search(el.name) or CLOSE_TAB.search(el.name) else None
         if tool == "window" and a.get("guessed"):      # inferred from meaning, and closing can lose your place
             return f"Close {a['app']}?"
         if tool == "look" and self.screenshots == "ask":
@@ -140,7 +159,7 @@ class Actions:
             return f'Click "{el.name}"?' if RISKY_NAME.search(el.name) else None
         if tool == "click_at":
             name = screen.name_at(*self._pixel(a["x"], a["y"]))
-            if RISKY_NAME.search(name):
+            if RISKY_NAME.search(name) or CLOSE_TAB.search(name):
                 return f'Click "{name}"?'
             seen = "" if name else self._words(a["x"], a["y"])      # drawn by the app itself
             return f'This may cost real money. Click "{seen}"?' if MONEY.search(seen) else None
@@ -182,8 +201,21 @@ class Actions:
         return self._start(uri, e.name)
 
     @staticmethod
+    def _show_browser() -> None:
+        """A page opened from the background can arrive in a browser that stays behind."""
+        end = time.monotonic() + 1
+        while time.monotonic() < end:
+            if win32.exe(win32.foreground()) in places.BROWSERS:
+                return
+            time.sleep(0.05)
+        if h := next((h for h in win32.windows() if win32.exe(h) in places.BROWSERS), 0):
+            win32.focus(h)
+
+    @staticmethod
     def _start(uri: str, label: str) -> str:
         os.startfile(uri)
+        if uri.startswith("http"):
+            Actions._show_browser()
         return f"opened {label}"
 
     def do_open_game_files(self, game: str) -> str:
@@ -194,7 +226,12 @@ class Actions:
             raise ValueError(f"{g.name} has no install folder at {g.path}")
         return self._start(g.path, f"{g.name} files")
 
-    def do_web_search(self, query: str) -> str:
+    def do_web_search(self, query: str, site: str = "") -> str:
+        name = re.sub(r"^www\.|\.(?:com|org|tv)$", "", site.lower().strip())
+        if name and name != "google":
+            url = SITES.get(name) or SITES["google"]
+            words = query if name in SITES else f"{query} {site}"
+            return self._start(url.format(quote_plus(words) if "=" in url else quote_plus(words).replace("+", "%20")), f"{query} on {site}")
         return self._start("https://www.google.com/search?q=" + quote_plus(query), f"search: {query}")
 
     def do_set_theme(self, mode: str) -> str:
@@ -206,7 +243,11 @@ class Actions:
     def do_set_volume(self, level=None, change=None, mute=None) -> str:
         return win32.set_volume(level, change, mute)
 
-    def do_media(self, action: str) -> str:
+    def do_media(self, action: str, seconds: float = 0) -> str:
+        if action in ("play", "pause"):
+            return media.play(win32.title(win32.foreground()), action == "play")
+        if action in ("restart", "jump"):
+            return media.seek(win32.title(win32.foreground()), *((0,) if action == "restart" else (None, seconds)))
         win32.press(action)
         return action.replace("_", "/")
 
@@ -264,9 +305,16 @@ class Actions:
     def _press(self, el, snap, button="left", double=False, mouse=False) -> str:
         if snap.locked:
             raise RuntimeError("that app runs as administrator, so Windows will not let me control it")
+        if el.kind in ("item", "row", "treeitem") and button == "left" and not double:
+            # An entry may be only a wrapper around the button that does the work, under the same name.
+            l, t, r, b = el.rect
+            el = next((e for e in snap.elements if e.kind in ("button", "checkbox", "radio", "link") and e.name == el.name and e.ref is not None
+                       and l <= (e.rect[0] + e.rect[2]) // 2 <= r and t <= (e.rect[1] + e.rect[3]) // 2 <= b), el)
         x, y = screen.live_center(el, snap)
         w, h = (el.rect[2] - el.rect[0]) // 2, (el.rect[3] - el.rect[1]) // 2
         self.show((x - w, y - h, x + w, y + h), el.name)
+        # A web page often answers automation by highlighting an entry without opening it. Only a real click is a click there.
+        mouse = mouse or (screen.is_web(snap.hwnd) and el.kind in ("item", "row", "treeitem") and win32.at(x, y) == snap.hwnd)
         if mouse or button != "left" or not screen.activate(el, double, snap.exe == "explorer.exe"):
             win32.tap(x, y, button, 2 if double else 1)
         return f"clicked {el.name}"
@@ -295,6 +343,49 @@ class Actions:
                 raise RuntimeError(f"step {n} of {len(r.steps)} of what you showed me failed ({out.removeprefix('error: ')})")
         return f"did what you showed me for {r.said}"
 
+    def do_habit(self, id: int) -> str:
+        """Goes where the user habitually goes, or presses what they press, with nothing to work out."""
+        g = self.memory and self.memory.graph
+        n = g and g.nodes.get(id)
+        if not n:
+            raise ValueError("that was forgotten")
+        if n.kind != "control":
+            return self._step("open", {"target": n.target})
+        if places.app_id(win32.foreground(), win32.exe(win32.foreground())) != n.app:
+            home = next((x for x in list(g.nodes.values()) if x.kind == "app" and x.app == n.app and x.target), None)
+            if not home:
+                raise ValueError(f"I can't open {n.app} by myself")
+            self._step("open", {"target": home.target})
+        path = [n]                  # a button inside a menu needs the menu opened first
+        while len(path) < 4 and (b := g.before(path[0].id)) and g.nodes[b] not in path and not self._visible(path[0].name):
+            path.insert(0, g.nodes[b])
+        for x in path:
+            exe, _, name = x.target.partition("|")
+            self._step("click_when_ready", {"name": name, "exe": exe})
+        return f"pressed {n.name}"
+
+    @staticmethod
+    def _visible(name: str) -> bool:
+        return any(e.name == name for e in screen.snapshot().elements)
+
+    def _step(self, tool: str, args: dict) -> str:
+        """One step of several, passing the same checks as any other action."""
+        out = self.run(tool, args, self.stop)
+        if self.stop.is_set():
+            raise win32.Interrupted
+        if out.startswith("error"):
+            raise RuntimeError(out.removeprefix("error: "))
+        return out
+
+    def do_usual(self, ids: tuple) -> str:
+        """Opens the apps the user always opens together, in their order."""
+        nodes = [n for i in ids if (n := self.memory.graph.nodes.get(i))]
+        for n in nodes:
+            self._step("open", {"target": n.target})
+            if self.stop.wait(0.4):
+                raise win32.Interrupted
+        return "opened " + ", ".join(n.name for n in nodes)
+
     def do_open_place(self, place: str) -> str:
         if not re.fullmatch(r"\d{1,20}", place):
             raise ValueError("not a Roblox game")
@@ -319,11 +410,12 @@ class Actions:
         win32.tap(px, py, button, 2 if double else 1, held=0.05)
         return "clicked"
 
-    def do_drag(self, x: float, y: float, x2: float, y2: float) -> str:
-        a, b = self._pixel(x, y), self._pixel(x2, y2)
-        self.show((*b, *b), "")
-        win32.drag(*a, *b, self.stop)
-        return "dragged"
+    def do_drag(self, x: float, y: float, path: list, seconds: float = 0) -> str:
+        """Holds the button from (x, y) through every point of the path. Without a path it is a long press."""
+        points = [self._pixel(px, py) for px, py in [(x, y), *path]]
+        self.show((*points[-1], *points[-1]), "")
+        win32.drag(points, self.stop, held=max(0, min(5, seconds)))
+        return "dragged" if path else "held the mouse button"
 
     def do_hover(self, x: float, y: float) -> str:
         win32.hover(*self._pixel(x, y), 0.6, self.stop)

@@ -69,7 +69,7 @@ def test_a_demonstration_becomes_a_lesson(world):
     wait(lambda: ends)
     text = " ".join(c.get("text", "") for c in api.sent[0])
     assert "dragged 'Card' at (50, 25) to (150, 25)" in text and "yellow ones go left" in text
-    assert m.notes("taught:b.exe|board") == "Sort cards\nYellow left" and ends[0][0] == "Sort cards" and not d.active and not d.shots
+    assert m.notes("taught:b.exe") == "Sort cards\nYellow left" and ends[0][0] == "Sort cards" and not d.active and not d.shots
 
 
 def test_stop_sends_nothing_and_private_windows_are_skipped(world):
@@ -106,7 +106,7 @@ def test_speech_while_watching_is_narration_not_commands(monkeypatch):
         def done(self): self.active = False; calls.append("done")
         def cancel(self): self.active = False
     s.demo = FakeDemo()
-    s.player.start = lambda goal, w="": calls.append(goal)
+    s.player.start = lambda goal, *a: calls.append(goal)
     s.on_start(), s.on_final("Can you watch me play this?")
     wait(lambda: "start" in calls)
     for said in ("close the window", "I'm done.", "Your turn."):

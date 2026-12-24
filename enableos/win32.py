@@ -1,6 +1,7 @@
 """Thin Win32 layer: input injection, windows, theme and volume."""
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import os
 import re
@@ -20,6 +21,7 @@ user32.WindowFromPoint.argtypes = [w.POINT]
 user32.WindowFromPoint.restype = w.HWND
 user32.GetForegroundWindow.restype = w.HWND
 user32.GetShellWindow.restype = w.HWND
+user32.GetWindow.restype = w.HWND
 user32.GetAncestor.restype = w.HWND
 user32.GetAncestor.argtypes = [w.HWND, w.UINT]
 user32.MonitorFromWindow.restype = w.HANDLE
@@ -122,6 +124,9 @@ def type_text(text: str, stop: threading.Event) -> None:
         time.sleep(0.03 if emoji else 0.004)
 
 
+NOTICE = 0.045           # seconds an app needs to see where the mouse is: three frames
+
+
 def cursor() -> tuple[int, int]:
     p = w.POINT()
     user32.GetCursorPos(ctypes.byref(p))
@@ -133,56 +138,77 @@ def click(button: str = "left", count: int = 1) -> None:
     _send([INPUT(0, _U(mi=_MI(0, 0, 0, f, 0, 0))) for _ in range(count) for f in (down, up)])
 
 
-def tap(x: int, y: int, button: str = "left", count: int = 1, held: float = 0) -> None:
-    """A real click for things automation cannot press. The mouse is back where it was in ~30 ms."""
+def at(x: int, y: int) -> int:
+    """The top-level window under a point."""
+    return user32.GetAncestor(user32.WindowFromPoint(w.POINT(x, y)), 2) or 0
+
+
+def move(x: float, y: float) -> None:
+    """Moves the mouse as a hand would. Modern apps follow these events, and do not notice a cursor that is simply put somewhere."""
+    left, top, width, height = (user32.GetSystemMetrics(i) for i in (76, 77, 78, 79))       # all monitors together
+    _send([INPUT(0, _U(mi=_MI(int((x - left) * 65536 / width) + 1, int((y - top) * 65536 / height) + 1, 0, 0xC001, 0, 0)))])
+
+
+def _button(name: str, up: bool = False) -> None:
+    flag = {"left": 2, "right": 8, "middle": 32}[name] << up
+    _send([INPUT(0, _U(mi=_MI(0, 0, 0, flag, 0, 0)))])
+
+
+@contextlib.contextmanager
+def visiting(x: int, y: int):
+    """The mouse goes there, gives the app a moment to notice, and is back where the user left it afterwards."""
     home = cursor()
-    hit = user32.WindowFromPoint(w.POINT(x, y))
+    hit = user32.WindowFromPoint(w.POINT(int(x), int(y)))
     bar = user32.GetAncestor(hit, 2) if hit and is_mine(hit) else 0
-    if bar:                 # our bar is over that spot: let this one click fall through it
+    if bar:                 # our bar is over that spot: let this fall through it
         style = user32.GetWindowLongW(w.HWND(bar), -20)
         user32.SetWindowLongW(w.HWND(bar), -20, style | 0x80020)
-    user32.SetCursorPos(x, y)
+    move(x, y)
     try:
-        if held:            # games sample the mouse once a frame and miss an instant click
-            down, up = {"left": (2, 4), "right": (8, 16)}[button]
-            for _ in range(count):
-                time.sleep(0.03)
-                _send([INPUT(0, _U(mi=_MI(0, 0, 0, down, 0, 0)))])
-                time.sleep(held)
-                _send([INPUT(0, _U(mi=_MI(0, 0, 0, up, 0, 0)))])
-        else:
-            click(button, count)
-        time.sleep(0.03)
+        time.sleep(NOTICE)
+        yield
+        time.sleep(NOTICE)      # leaving sooner drags along whatever the app has not finished with
     finally:
         user32.SetCursorPos(*home)
         if bar:
             user32.SetWindowLongW(w.HWND(bar), -20, style)
 
 
+def tap(x: int, y: int, button: str = "left", count: int = 1, held: float = 0) -> None:
+    """A real click, for things automation cannot press. `held` is for games, which sample the mouse once a frame."""
+    with visiting(x, y):
+        for n in range(count):
+            if n:
+                time.sleep(0.03)
+            _button(button)
+            try:
+                time.sleep(held or 0.02)
+            finally:
+                _button(button, up=True)
+
+
 def hover(x: int, y: int, seconds: float, stop: threading.Event) -> None:
-    home = cursor()
-    user32.SetCursorPos(x, y)
-    try:
+    with visiting(x, y):
         stop.wait(seconds)
-    finally:
-        user32.SetCursorPos(*home)
 
 
-def drag(x: int, y: int, x2: int, y2: int, stop: threading.Event) -> None:
-    """Press, glide, release. The button is always released, whatever happens."""
-    home = cursor()
-    user32.SetCursorPos(x, y)
-    _send([INPUT(0, _U(mi=_MI(0, 0, 0, 2, 0, 0)))])
-    try:
-        for i in range(1, 21):
-            if stop.wait(0.015):
-                break
-            user32.SetCursorPos(x + (x2 - x) * i // 20, y + (y2 - y) * i // 20)
-        time.sleep(0.03)
-    finally:
-        _send([INPUT(0, _U(mi=_MI(0, 0, 0, 4, 0, 0)))])
-        time.sleep(0.03)
-        user32.SetCursorPos(*home)
+def drag(points: list[tuple[int, int]], stop: threading.Event, button: str = "left", held: float = 0) -> None:
+    """Presses at the first point, glides through the others and lets go at the last. With one point it is a long press.
+    The button is always released, whatever happens."""
+    with visiting(*points[0]):
+        _button(button)
+        try:
+            stop.wait(max(NOTICE, held))
+            quick = 4 if len(points) > 8 else 12         # a curve has its own points; a straight line needs some in between
+            for (x, y), (x2, y2) in zip(points, points[1:]):
+                steps = max(2, min(quick, int(max(abs(x2 - x), abs(y2 - y)) / 6)))
+                for i in range(1, steps + 1):
+                    if stop.wait(0.01):
+                        return
+                    move(x + (x2 - x) * i / steps, y + (y2 - y) * i / steps)
+            stop.wait(NOTICE)
+        finally:
+            _button(button, up=True)
 
 
 def hold(combo: str, seconds: float, stop: threading.Event) -> None:
@@ -297,7 +323,16 @@ def cloaked(hwnd) -> bool:
 
 
 def foreground() -> int:
-    return user32.GetForegroundWindow() or 0
+    return host(user32.GetForegroundWindow() or 0)
+
+
+def host(h: int) -> int:
+    """The window a floating toolbar or menu belongs to: it has no title bar and leaves its window usable. A dialog, which does not,
+    stands for itself. Without this a picture of "the active window" shows only the toolbar."""
+    owner = user32.GetWindow(w.HWND(h), 4) if h else 0
+    if owner and not user32.GetWindowLongW(w.HWND(h), -16) & 0xC00000 and user32.IsWindowVisible(w.HWND(owner)) and user32.IsWindowEnabled(w.HWND(owner)):
+        return owner
+    return h
 
 
 def focus(hwnd) -> bool:

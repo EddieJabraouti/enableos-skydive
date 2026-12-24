@@ -59,6 +59,15 @@ def current(catalog, since: float) -> Place | None:
     return Place("app", "", title, exe)
 
 
+def app_id(h: int, exe: str) -> str:
+    """What knowledge is filed under: the program, or the website whichever browser shows it. "" when private."""
+    if exe not in BROWSERS:
+        return exe
+    if PRIVATE.search(win32.title(h)) or PRIVATE.search(_full_name(h)):
+        return ""
+    return (urlsplit(tidy(_address(h))).hostname or "").removeprefix("www.") or exe
+
+
 def tidy(url: str) -> str:
     """A page address without sign-in details; "" when it is not a web page."""
     url = url.strip()
@@ -121,7 +130,7 @@ def roblox_place(since: float, logs: Path | None = None) -> str:
     found = []
     try:
         for f in logs.glob("*.log"):
-            if f.stat().st_mtime < since:
+            if f.stat().st_mtime < since - 2:       # file times run a little behind the clock
                 continue
             with open(f, encoding="utf-8", errors="replace") as lines:
                 for line in lines:

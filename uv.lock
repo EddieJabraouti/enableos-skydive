@@ -135,6 +135,7 @@ dependencies = [
     { name = "winrt-windows-foundation-collections" },
     { name = "winrt-windows-globalization" },
     { name = "winrt-windows-graphics-imaging" },
+    { name = "winrt-windows-media-control" },
     { name = "winrt-windows-media-ocr" },
     { name = "winrt-windows-storage-streams" },
 ]
@@ -163,6 +164,7 @@ requires-dist = [
     { name = "winrt-windows-foundation-collections", specifier = ">=3" },
     { name = "winrt-windows-globalization", specifier = ">=3" },
     { name = "winrt-windows-graphics-imaging", specifier = ">=3" },
+    { name = "winrt-windows-media-control", specifier = ">=3" },
     { name = "winrt-windows-media-ocr", specifier = ">=3" },
     { name = "winrt-windows-storage-streams", specifier = ">=3" },
 ]
@@ -1009,6 +1011,21 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/b3/19/8795a7b3c4d24aebceb30eaf4cb69b44b8baabf35ca4cb98b0df4305abb2/winrt_windows_graphics_imaging-4!10.0.28000.3231.tar.gz", hash = "sha256:6f2d16de15172470a97e97e141839eb6d35c329588f7672b119d8c6060ddf783", size = 19770, upload-time = "2026-12-12T19:16:53.063Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/f2/3c/da3bb992d8c4c17697c9a6884fab8fcad947e4ee9c294b02f500771a4077/winrt_windows_graphics_imaging-4!10.0.28000.3231-py3-none-any.whl", hash = "sha256:302b8568c3b0a390754a5bc2c9d98f41173014833330d858da354181cf6ec0dd", size = 22015, upload-time = "2026-12-12T19:12:43.91Z" },
+]
+
+[[package]]
+name = "winrt-windows-media-control"
+version = "4!10.0.28000.3231"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "winrt-runtime" },
+    { name = "winrt-windows-foundation" },
+    { name = "winrt-windows-foundation-collections" },
+    { name = "winrt-windows-storage-streams" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/f2/17/6c34748f2fe6246bb94845fbeec12e0a927359ab46ffdc0d3ebee8ee6c90/winrt_windows_media_control-4!10.0.28000.3231.tar.gz", hash = "sha256:c5efef031359ce0ed19a124f88a01dfa3ca494167ae29215df1b3556d29843f2", size = 11334, upload-time = "2026-12-12T19:17:09.644Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/6a/96/fd16a9428a115f5f000da40c15d21f470c554f5f75051e383a2fec7ce050/winrt_windows_media_control-4!10.0.28000.3231-py3-none-any.whl", hash = "sha256:b4765b0afa0ff8efbdbdb9ee96a149260c13b97624f6a53432cbf9cf9c676528", size = 14624, upload-time = "2026-12-12T19:13:05.35Z" },
 ]
 
 [[package]]

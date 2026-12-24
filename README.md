@@ -14,6 +14,7 @@ The first run downloads three small models (81 MB) to `%LOCALAPPDATA%\EnableOS\m
 | Control | Effect |
 | --- | --- |
 | Talk / Stop, or Ctrl+Alt+Space | Start or stop listening |
+| Microphone button | Mute: lets go of the microphone, while a running job carries on |
 | ✕ | Quit |
 | Esc twice, or say "stop" | Drop everything in progress |
 | `uv run python -m enableos --plan "open brave"` | Show the local plan without running it |
@@ -80,7 +81,13 @@ EnableOS is started as administrator too.
 (send, delete, buy...), delete keys, and Enter in chat, mail and terminal windows. Silence means no.
 This is a word list, so an icon with no name or an unusual label can get past it.
 
-The bar and the agent's cursor show up in screenshots, recordings and screen shares. They are left out only of the
+The dot shows a microphone when off, green that follows your voice when listening, a turning blue arc when working, and a tick when
+something is done. It never shows a transcript. Drag it anywhere. Mute and learning sit beside it; hover for quit.
+
+What was asked and done is written to `%LOCALAPPDATA%\EnableOS\log.txt`, on this PC only, so a wrong move can be traced.
+Typed text is left out, it keeps half a megabyte at most, and "forget everything" deletes it.
+
+The dot and the agent's cursor show up in screenshots, recordings and screen shares. They are left out only of the
 captures the app takes for itself.
 
 ## Screenshots
@@ -91,14 +98,16 @@ picture of the active window. Set `ENABLEOS_SCREENSHOTS` in `.env` to `allow` (d
 ## Tasks
 
 "Play this", "go through all of these", "keep doing it until it's done": the request becomes a task that keeps going until
-the goal is visibly reached, it gets stuck, or it hits a limit. The bar shows the goal, step and cost.
+the goal is visibly reached, it gets stuck, or it hits a limit. Hover over the dot for the goal, step and cost.
 
 - Say "stop", click Stop or press Esc twice to end it. "Keep going" resumes the last one.
-- Talking does not cancel a task. What you say is passed to it, so you can steer.
+- What you say meanwhile is sorted in under a second: help with the job steers it, a different request replaces it, and other talk is
+  ignored. The job makes no move while that is decided.
 - A task pauses at $0.50 (`ENABLEOS_TASK_BUDGET`), 400 steps or 30 minutes.
 - Tasks are done by sight. Every turn, `ENABLEOS_TASK_MODEL` (default `gpt-6-luna`) gets a picture of the active window, its own
-  notes and its last moves. It keeps notes on each app's layout in `memory.db` and reuses them next time.
-- Requests that turn out to need more than 3 steps are handed to the same model. The realtime model does quick ones.
+  notes and its last moves. It keeps one manual per app or website in `memory.db` and reuses it next time.
+- The realtime model only listens, answers and picks direct actions (open, search a site, media, volume, windows). Everything that needs
+  a click or typing, even one click, goes to the task model, which gets a picture plus the app's controls grouped by part of the app.
 - It borrows your mouse for each click, and does not act if you have switched to another window.
 
 ## Showing it how
@@ -109,6 +118,38 @@ the layout and the steps. Then "your turn", or any later task in that app, uses 
 - Up to 14 pictures of the active window, your clicks and what you said go to OpenAI when you say "done". Stop sends nothing.
 - Which letters you type is never recorded, though typed text can be visible in the pictures. Private browser windows are skipped.
 - Only the written lesson is kept, in `memory.db`.
+
+## Learning from ordinary use
+
+While EnableOS is open, even with Talk off, it notes how you use the PC and builds a graph from it. No model is involved and
+nothing is sent. It pauses while you talk to it or while it works, and the button with three linked dots
+is violet when it is on. Click it to pause.
+
+- Nodes: apps and websites (a website counts as an app, whichever browser), the pages and folders you return to, and the names of
+  buttons, tabs and menu items you press. Links: what usually follows what, inside an app and from one app to the next.
+- Three uses make a habit. Then "open the usage page", "open voice settings in Discord" or "open my usual stuff" run locally,
+  without a model. Meaning counts too: "pull up my api costs" finds the usage page.
+- What it is less sure of is given to the model as a hint, limited to the app in use and to what matches the request.
+- Never noted: what you type, list rows, links and page text, private windows, password managers, searches, and pages that look like
+  sign-in, banking, payment, health or adult sites. That last check goes by words in the title and address, so it can miss some.
+- Buttons are not noted in full-screen games. One-off items are deleted after 30 days.
+- Say "stop learning" or "start learning"; the choice survives a restart. "Forget everything" deletes it all.
+
+## Jobs it can repeat by itself
+
+When the model finishes a job of up to six steps, the way is kept: what was pressed, by name, and what the screen showed at the end.
+The next time you ask, it runs on this PC in well under a second, free, with no picture taken. This works the same in every app.
+
+- Each step is looked up again by name, and the end is checked. If anything is missing or different, the model takes over, is told how
+  far it got, and a way that keeps failing is deleted.
+- If what you asked for is not named by what was pressed or where it ended, it has to work the same way twice before it is reused.
+- Not kept: jobs with a step that needs your confirmation, jobs you corrected on the way, "the first one" or "this", text you did not
+  say yourself, sensitive pages, and anything while learning is paused.
+- Say "no, not that" within 30 seconds, or "forget that" within two minutes, to delete the way it just used.
+- The model is also given up to three related ways as hints when it does have to work something out.
+
+Say "show me my stats" for the last 7 days: requests done without AI, typical times and what the AI ones cost. Only these numbers
+are stored, never what was said.
 
 ## Learning from you
 
@@ -139,6 +180,8 @@ Only while listening, and only with an API key set:
   audio is cleared before the model answers it, and a one-line text summary is sent to keep the conversation coherent.
 - For model requests: the active window's title, its controls, **the visible text and field contents**
   (never password fields), other window titles, and a screenshot if the model asks for one.
+
+- With learning on: names, page addresses and buttons from the graph, and earlier jobs, that match the request or the app in use.
 
 Answers to confirmations stay local. Without a key, nothing is sent.
 

@@ -40,6 +40,9 @@ INTENTS: list[tuple[Call, list[str]]] = [
     (call("media", action="next"), [
         "next song", "skip this track", "i don't like this song", "play something else", "go to the next track"]),
     (call("media", action="previous"), ["previous song", "play that last song again", "go back a track"]),
+    (call("media", action="restart"), [
+        "play this video from the beginning", "start the video over", "take the song back to the start", "i want to watch this from the start",
+        "rewind it all the way"]),
     (call("window", action="show_desktop"), [
         "show the desktop", "hide all the windows", "clear my screen", "get everything out of the way"]),
     (call("screenshot"), ["take a screenshot", "capture my screen", "save a picture of the screen", "grab the screen"]),

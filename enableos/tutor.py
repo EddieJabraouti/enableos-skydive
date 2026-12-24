@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from rapidfuzz import fuzz
 
 from . import places, screen, win32
-from .memory import Memory, sound, split
+from .memory import VAGUE, Memory, sound, split, vague
 from .places import BROWSERS, Place
 from .reflex import clean
 
@@ -81,7 +81,7 @@ def describe(items: list[Did]) -> str:
 def related(said: str, *texts: str) -> bool:
     """Does what the user did have anything to do with what they said? Compared by sound."""
     verb, x = split(said)
-    wanted = [sound(x)] if verb else [sound(w) for w in clean(x).split() if w not in screen.STOPWORDS]
+    wanted = [sound(x)] if verb else [sound(w) for w in clean(x).split() if w not in screen.STOPWORDS and w not in VAGUE]
     for t in texts:
         s = sound(t)
         if any(len(w) >= 4 and len(s) >= 0.7 * len(w) and fuzz.partial_ratio(w, s) >= 82 for w in wanted):
@@ -168,7 +168,7 @@ class Tutor:
     def begin(self, said: str) -> None:
         self.end(replaced=True)
         self.said = ""
-        if QUESTION.match(clean(said)):
+        if QUESTION.match(clean(said)) or vague(said) or self.memory.graph.paused:
             return
         self._open(Lesson(said))
 

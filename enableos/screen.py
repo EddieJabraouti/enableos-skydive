@@ -28,7 +28,12 @@ TYPES = {50000: "button", 50002: "checkbox", 50003: "combobox", 50004: "edit", 5
          50011: "menuitem", 50013: "radio", 50019: "tab", 50024: "treeitem", 50031: "button", 50030: "document",
          50029: "row", 50015: "slider"}
 TEXT = 50020
+# What holds other things: menu, list, tab strip, toolbar, tree, custom, group, window, pane.
+HOLDERS = (50009, 50008, 50018, 50021, 50023, 50025, 50026, 50032, 50033)
+POPUPS = {"dialog", "alertdialog", "listbox", "menu"}
+AREAS = {"main": "main content", "navigation": "navigation", "complementary": "side panel", "search": "search", "banner": "header"}
 CONTROLS, TEXT_CHARS = 200, 6000        # budget per screen; anything cut is counted, never silent
+HEAD = "## "                            # starts the line that names a part of the app
 SPARSE = 8                              # fewer items than this and the app is not really telling us anything
 CHROME = {"system", "minimize", "minimise", "maximize", "maximise", "restore", "close"}
 STOPWORDS = set("the a an my this that it to in on of for and then with please click press select open choose go tap "
@@ -61,6 +66,7 @@ class Element:
     rect: tuple[int, int, int, int]
     ref: object = None
     state: str = ""         # what a glance would tell you: focused, checked, current value...
+    area: str = ""          # the part of the app it is in
     key: tuple = ()         # the identity Windows gives a control
     id: int = -1            # keeps its number for as long as the window stays in front
 
@@ -87,6 +93,14 @@ class Snapshot:
         for i, e in enumerate(self.elements):
             if e.id < 0:
                 e.id = i
+
+    def under(self, x: int, y: int, label: str = "") -> Element | None:
+        """What is at a point: the thing called `label` if it is there, else the smallest one whose name is its own."""
+        at = [e for e in self.elements if e.name and e.kind != "document" and e.rect[0] <= x <= e.rect[2] and e.rect[1] <= y <= e.rect[3]]
+        at.sort(key=lambda e: (e.rect[2] - e.rect[0]) * (e.rect[3] - e.rect[1]))
+        said = squash(label)
+        elsewhere = {e.name for e in self.elements if e not in at}      # a button and its wrapper share a name, and are one thing
+        return next((e for e in at if said and squash(e.name) == said), None) or next((e for e in at if e.name not in elsewhere), None)
 
     def by_id(self, id: int) -> Element | None:
         return next((e for e in self.elements if e.id == id), None)
@@ -151,6 +165,21 @@ class Snapshot:
         if self.others:
             lines.append("Other windows: " + "; ".join(self.others))
         return "\n".join(lines)
+
+    def map(self, shot, room: int = 9000) -> str:
+        """The same, with where each thing is in a picture of the window, for a model that looks at both."""
+        out = []
+        for x in self.body:
+            if isinstance(x, str):
+                out.append(x if x.startswith(HEAD) else f"  {x[:160]}")
+                continue
+            e = self.elements[x]
+            l, t, r, b = e.rect
+            out.append(f"[{e.id}] {e.line()} @{round(((l + r) / 2 - shot.left) / shot.scale)},{round(((t + b) / 2 - shot.top) / shot.scale)}")
+        while out and sum(map(len, out)) + len(out) > room:       # long pages lose their plain text first, from the end
+            at = next((i for i in range(len(out) - 1, -1, -1) if out[i].startswith("  ")), len(out) - 1)
+            del out[at]
+        return "\n".join(out)
 
     def lines(self) -> list[str]:
         return [self.elements[x].line() if isinstance(x, int) else x for x in self.body]
@@ -219,7 +248,7 @@ def snapshot(read: bool = True) -> Snapshot:
                 _read_controls(snap)
         except comtypes.COMError:
             pass    # the window closed or refuses automation
-        if read and sum(isinstance(x, str) or snap.elements[x].name.lower() not in CHROME for x in snap.body) < SPARSE:
+        if read and sum(not x.startswith(HEAD) if isinstance(x, str) else snap.elements[x].name.lower() not in CHROME for x in snap.body) < SPARSE:
             _read_pixels(snap)
     _number(snap)
     snap.mark = mark
@@ -269,12 +298,12 @@ def _request(uia):
     if not hasattr(_local, "query"):
         req = uia.CreateCacheRequest()
         for p in (U.UIA_NamePropertyId, U.UIA_ControlTypePropertyId, U.UIA_BoundingRectanglePropertyId,
-                  U.UIA_RuntimeIdPropertyId, U.UIA_IsEnabledPropertyId, U.UIA_HasKeyboardFocusPropertyId, U.UIA_IsPasswordPropertyId,
+                  U.UIA_AriaRolePropertyId, U.UIA_RuntimeIdPropertyId, U.UIA_IsEnabledPropertyId, U.UIA_HasKeyboardFocusPropertyId, U.UIA_IsPasswordPropertyId,
                   U.UIA_ValueValuePropertyId, U.UIA_ToggleToggleStatePropertyId,
                   U.UIA_SelectionItemIsSelectedPropertyId, U.UIA_ExpandCollapseExpandCollapseStatePropertyId):
             req.AddProperty(p)
         kinds = uia.CreatePropertyCondition(U.UIA_ControlTypePropertyId, TEXT)
-        for t in TYPES:
+        for t in (*TYPES, *HOLDERS):
             kinds = uia.CreateOrCondition(kinds, uia.CreatePropertyCondition(U.UIA_ControlTypePropertyId, t))
         _local.query = req, uia.CreateAndCondition(
             kinds, uia.CreatePropertyCondition(U.UIA_IsOffscreenPropertyId, False))
@@ -305,22 +334,44 @@ def _state(el, kind: str, name: str) -> str:
     return ", ".join(out)
 
 
+def _area(el, name: str) -> str:
+    """What a person would call this part of the app, or "" when it is only there for layout."""
+    role = (el.GetCachedPropertyValue(U.UIA_AriaRolePropertyId) or "").lower()
+    if role in POPUPS or el.CachedControlType == 50009:
+        return f"popup: {name}" if name else "popup"
+    if role in ("article", "listitem", "row", "generic", "text", "img"):       # one message or card, not a part of the app
+        return ""
+    return name[:60] or AREAS.get(role, "")
+
+
 def _read_controls(snap: Snapshot) -> None:
     uia = _uia()
     req, cond = _request(uia)
     # One cross-process call returns everything, properties included.
     found = uia.ElementFromHandle(snap.hwnd).FindAllBuildCache(U.TreeScope_Descendants, cond, req)
     seen, chars, texts = set(), 0, []
-    for i in range(min(found.Length, 1500)):
+    inside, told = [], ""       # the parts of the app we are in, outermost first; things arrive in tree order
+    for i in range(min(found.Length, 2500)):
         el = found.GetElement(i)
         r, kind = el.CachedBoundingRectangle, TYPES.get(el.CachedControlType, "text")
         name = " ".join((el.CachedName or "").split())
         rect = (r.left, r.top, r.right, r.bottom)
-        if r.right - r.left < 3 or r.bottom - r.top < 3 or (name, rect) in seen:
+        middle = (r.left + r.right) // 2, (r.top + r.bottom) // 2
+        while inside and not (inside[-1][1][0] <= middle[0] <= inside[-1][1][2] and inside[-1][1][1] <= middle[1] <= inside[-1][1][3]):
+            inside.pop()
+        if el.CachedControlType in HOLDERS:
+            if r.right > r.left and r.bottom > r.top and (area := _area(el, name)):
+                inside.append((area, rect))
+            continue
+        if r.right - r.left < 3 or r.bottom - r.top < 3 or (name, rect, kind == "text") in seen:
             continue
         if not name and kind not in ("edit", "document"):
             continue
-        seen.add((name, rect))
+        seen.add((name, rect, kind == "text"))        # a heading and the link inside it look alike: keep the link
+        area = " > ".join(dict.fromkeys(a for a, _ in inside[-2:]))
+        if area != told and (kind == "text" or len(snap.elements) < CONTROLS):
+            told = area
+            snap.body.append(f"{HEAD}{area or 'rest of the window'}")
         if kind == "text":
             if chars + len(name) > TEXT_CHARS:
                 snap.cut += 1
@@ -333,13 +384,15 @@ def _read_controls(snap: Snapshot) -> None:
         else:
             snap.body.append(len(snap.elements))
             snap.elements.append(Element(kind, name[:100], rect, el, _state(el, kind, name),
-                                         tuple(el.GetCachedPropertyValue(U.UIA_RuntimeIdPropertyId) or ())))
-    snap.cut += max(0, found.Length - 1500)
+                                         area, tuple(el.GetCachedPropertyValue(U.UIA_RuntimeIdPropertyId) or ())))
+    snap.cut += max(0, found.Length - 2500)
     # A button's own label arrives again as text inside it: drop the echo.
     echo = {at for at, name, (l, t, r, b) in texts if any(
         name in e.name and e.rect[0] <= l and e.rect[1] <= t and e.rect[2] >= r and e.rect[3] >= b
         for e in snap.elements)}
-    snap.body = [x for at, x in enumerate(snap.body) if at not in echo]
+    body = [x for at, x in enumerate(snap.body) if at not in echo]
+    head = lambda x: isinstance(x, str) and x.startswith(HEAD)
+    snap.body = [x for at, x in enumerate(body) if not head(x) or (at + 1 < len(body) and not head(body[at + 1]))]
 
 
 def grab(m, area: dict) -> tuple[tuple[int, int], bytes]:
@@ -476,6 +529,11 @@ def activate(el: Element, double: bool = False, in_explorer: bool = False) -> bo
     return False
 
 
+def is_web(h: int) -> bool:
+    """A browser, or an app built like one, such as Discord."""
+    return win32.class_name(h).startswith(("Chrome_WidgetWin", "Mozilla"))
+
+
 def name_at(x: int, y: int) -> str:
     try:
         return _uia().ElementFromPoint(U.tagPOINT(x, y)).CurrentName or ""
@@ -508,6 +566,20 @@ def difference(a: Shot, b: Shot) -> float:
     if a.tiny is None or b.tiny is None or a.tiny.size != b.tiny.size:
         return 1.0
     return _share(a.tiny, b.tiny)
+
+
+def marked(a: Shot, b: Shot, points: list, least: int = 20) -> bool:
+    """Did a stroke leave anything? A thin line is lost in the small copies, so this looks at the picture itself, around the stroke."""
+    if a.image is None or b.image is None or a.image.size != b.image.size or not a.size:
+        return False
+    from PIL import ImageChops
+    k = a.image.width / a.size[0]
+    xs, ys = [p[0] * k for p in points], [p[1] * k for p in points]
+    box = max(0, int(min(xs)) - 6), max(0, int(min(ys)) - 6), min(a.image.width, int(max(xs)) + 7), min(a.image.height, int(max(ys)) + 7)
+    if box[0] >= box[2] or box[1] >= box[3]:
+        return False
+    d = ImageChops.difference(a.image.convert("RGB").crop(box), b.image.convert("RGB").crop(box)).convert("L").point(lambda v: 255 * (v > 30))
+    return d.histogram()[255] > least
 
 
 def moved(a: Shot, b: Shot, x: float, y: float) -> bool:

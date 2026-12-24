@@ -5,6 +5,7 @@ import logging
 import os
 import sys
 import time
+from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 
 from . import env
@@ -14,27 +15,46 @@ TASK_MODEL = "gpt-6-luna"               # for long jobs and games, done by sight
 
 
 class Mic:
-    """Talk stays on until Stop. The button and the hotkey do the same thing."""
+    """Talk stays on until Stop. Mute lets go of the microphone and nothing else: a running job carries on."""
 
     def __init__(self, bar, session, ears):
-        self.bar, self.session, self.ears = bar, session, ears
+        self.bar, self.session, self.ears, self.on = bar, session, ears, False
+        bar.muting.connect(self.mute)
+        bar.teaching.connect(lambda: session.set_learning())
         bar.toggled.connect(self.press)
         bar.answered.connect(session.reply)
 
     def press(self) -> None:
-        if self.ears.mic:
+        if self.on:
+            self.on = False
             self.ears.stop()
             self.bar.set_mic(False)
             self.session.stop()
             return
         self.session.start()
+        if self._listen():
+            self.on = True
+            self.bar.set_mic(True)
+        else:
+            self.session.stop()
+
+    def mute(self) -> None:
+        if not self.on:
+            return
+        if self.ears.mic:
+            self.ears.stop()
+            self.session.cut_off()
+            self.bar.set_muted(True)
+        elif self._listen():
+            self.bar.set_muted(False)
+
+    def _listen(self) -> bool:
         try:
             self.ears.start()
+            return True
         except Exception as e:
-            self.session.stop()
             self.bar.popup(f"Could not open the microphone: {e}")
-            return
-        self.bar.set_mic(True)
+            return False
 
 
 def say(text: str, icon: int) -> None:
@@ -58,7 +78,7 @@ def first_instance() -> bool:
 
 def check(path: str) -> int:
     """Exercises every native piece once and writes what happened, to prove a build is complete."""
-    from pathlib import Path
+
 
     def settings():
         file = env.load()
@@ -114,6 +134,26 @@ def check(path: str) -> int:
     return bad
 
 
+def diary(path: Path) -> None:
+    """What was asked and what was done about it, on this PC only, so a wrong move can be traced. Half a megabyte at most."""
+    from logging.handlers import RotatingFileHandler
+
+    class Diary(RotatingFileHandler):
+        def erase(self) -> None:
+            """Part of "forget everything"."""
+            with self.lock:
+                self.close()
+                self.stream = None
+                for f in (path, Path(f"{path}.1")):
+                    f.unlink(missing_ok=True)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    out = Diary(path, maxBytes=250_000, backupCount=1, encoding="utf-8", delay=True)
+    out.setFormatter(logging.Formatter("%(asctime)s %(name)s %(message)s"))
+    log = logging.getLogger("enableos")
+    log.setLevel(logging.INFO)
+    log.addHandler(out)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(prog="enableos", description="Voice control overlay for Windows")
     ap.add_argument("--plan", metavar="TEXT", help="show what the local lane would do with TEXT, without doing it")
@@ -153,7 +193,7 @@ def main() -> int:
     from .session import Keys, Session
     bar = Overlay()
     if models.missing():
-        bar.line.setText("First run: downloading speech models (81 MB)")
+        bar._say("First run: downloading speech models (81 MB)")
         bar.button.setEnabled(False)
         bar.show()
         with ThreadPoolExecutor(1) as pool:
@@ -163,9 +203,10 @@ def main() -> int:
                 time.sleep(0.02)
             job.result()
         bar.button.setEnabled(True)
-        bar.line.setText("Starting")
+        bar._say("Starting")
         app.processEvents()
     home = models.HOME
+    diary(home.parent / "log.txt")
     session = Session(Catalog.load(), bar, os.environ.get("OPENAI_API_KEY"),
                       os.environ.get("ENABLEOS_MODEL", DEFAULT_MODEL),
                       semantic=Semantic(home / models.MEANING), screenshots=env.screenshots(),
@@ -178,6 +219,7 @@ def main() -> int:
     Keys(bar.toggled.emit, session.halt).start()
     bar.show()
     bar._refresh()
+    session.watch_habits()
     if args.start:
         mic.press()
     code = app.exec()

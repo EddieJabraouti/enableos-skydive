@@ -14,6 +14,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
+from . import media
 from .catalog import FOLDERS, SETTINGS, Catalog, score, words
 
 
@@ -68,7 +69,8 @@ STEP = re.compile(r"(?:turn (?P<a>up|down) (?:the |my )?(?:volume|sound)|(?:turn
                   r"(?:turn it|make it) (?P<c>up|down|louder|quieter))")
 MUTE = re.compile(r"(?P<un>un ?)?mute(?: (?:the |my )?(?:sound|volume|audio|pc|computer))?")
 MEDIA = [(re.compile(p), a) for p, a in (
-    (r"(?:pause|resume|play)(?: (?:the |my )?(?:music|song|video|track))?", "play_pause"),
+    (r"pause(?: (?:the |my |this )?(?:music|song|video|track|it))?", "pause"),
+    (r"(?:resume|play|unpause)(?: (?:the |my |this )?(?:music|song|video|track))?", "play"),
     (r"(?:next|skip)(?: (?:the |this )?(?:song|track))?", "next"),
     (r"(?:previous|last) (?:song|track)", "previous"))]
 WINDOW = re.compile(r"(?P<a>minimi[sz]ed?|maximi[sz]ed?|close)(?: (?:this|the|that|current))?(?: window| it)?")
@@ -145,7 +147,8 @@ class Reflex:
     """`screen()` gives the names of controls now visible; `is_open(name)` says if such a window exists."""
 
     def __init__(self, catalog: Catalog, screen=lambda: [], is_open=lambda name: False, semantic=None,
-                 learned=lambda text, exact: None):
+                 learned=lambda text, exact: None, habits=lambda text, loose: None):
+        self.habits = habits        # what ordinary use has shown: request -> (tool, arguments)
         self.learned = learned      # what the user has taught: phrase -> routine id
         self.catalog, self.screen, self.is_open, self.semantic = catalog, screen, is_open, semantic
         self.names = [" ".join(words(e.name)) for e in catalog.entries]
@@ -207,7 +210,7 @@ class Reflex:
                 if c and c.tool == "window":
                     return c if self.is_open(e.name) else None
                 return c
-        return None
+        return self.habit(t, True)
 
     def early(self, partial: str) -> list[Call]:
         """Calls that are already certain mid-sentence, because a separator closed their clause."""
@@ -236,7 +239,13 @@ class Reflex:
         if c := self.fixed(t) or self.on_object(t) or self.target(t):
             return c
         i = self.learned(t, False)
-        return None if i is None else call("replay", id=i)
+        if i is not None:
+            return call("replay", id=i)
+        return self.habit(t, False)
+
+    def habit(self, t: str, loose: bool) -> Call | None:
+        found = self.habits(t, loose)
+        return call(found[0], **{k: tuple(v) if isinstance(v, list) else v for k, v in found[1].items()}) if found else None
 
     def on_object(self, t: str) -> Call | None:
         """An action verb plus something that exists: an open window, or a control on screen."""
@@ -285,6 +294,8 @@ class Reflex:
             return call("set_volume", change=10 if up else -10)
         if m := MUTE.fullmatch(t):
             return call("set_volume", mute=not m["un"])
+        if media.RESTART.fullmatch(t):
+            return call("media", action="restart")
         for rx, action in MEDIA:
             if rx.fullmatch(t):
                 return call("media", action=action)

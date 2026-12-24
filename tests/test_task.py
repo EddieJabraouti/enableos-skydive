@@ -63,14 +63,14 @@ def test_one_request_runs_until_finished(play):
 
 def test_notes_and_moves_carry_over(play):
     m = Memory(":memory:")
-    p = play([{"why": "study", "notes": "shop is right, start at 600,300", "actions": [CLICK]}, [DONE]], memory=m)
+    p = play([{"why": "study", "notes": "buy, then start", "app_notes": "shop is right", "actions": [CLICK]}, [DONE]], memory=m)
     p.start("win", "WIN shows")
     wait(lambda: p.ends)
-    assert "none yet" in p.api.asked[0] and "shop is right" in p.api.asked[1] and "1. study -> click 5 5: screen changed" in p.api.asked[1]
+    assert "none yet" in p.api.asked[0] and "buy, then start" in p.api.asked[1] and "shop is right" in p.api.asked[1] and "1. study -> click 5 5: screen changed" in p.api.asked[1]
     again = play([[DONE]], memory=m)
     again.start("win")
     wait(lambda: len(again.ends) == 2)
-    assert "earlier session" in again.api.asked[0] and "shop is right" in again.api.asked[0]            # remembered for the next game
+    assert "shop is right" in again.api.asked[0] and "buy, then" not in again.api.asked[0]            # remembered for the next game
 
 
 def test_a_failed_move_drops_the_rest_of_the_plan_and_is_reported(play):
@@ -196,6 +196,8 @@ def test_talking_over_a_task_does_not_replace_it(monkeypatch):
 
     class FakePlayer:
         task = Task("play")
+        last = None
+        def sort(self, t, api): return "not_for_me" if "news" in t else "about"
         def steer(self, t): sent.append(t)
         def stop(self): sent.append("STOPPED")
 
@@ -206,7 +208,8 @@ def test_talking_over_a_task_does_not_replace_it(monkeypatch):
     for said in ("and that was the evening news", "close the window", "boom", "set the volume to twenty"):
         s.on_start(), s.on_partial(said), s.on_final(said)
     s.pool.submit(lambda: None).result()
-    assert sent == ["and that was the evening news", "close the window"] and ran == ["set_volume"]
+    s.sorter.submit(lambda: None).result()
+    assert sent == ["close the window"] and ran == ["set_volume"]
     s.on_start(), s.on_final("stop")
     assert sent[-1] == "STOPPED"
 

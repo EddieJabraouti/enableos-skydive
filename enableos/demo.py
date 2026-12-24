@@ -13,7 +13,7 @@ import time
 from typing import Callable
 
 from . import places, screen, win32
-from .task import Api, Refused, app_key
+from .task import Api, Refused
 from .tutor import TEXT_KEYS, point
 
 log = logging.getLogger(__name__)
@@ -117,7 +117,7 @@ class Demo:
             return
         if self.shots and self.shots[-1][1].hwnd == shot.hwnd and screen.difference(self.shots[-1][1], shot) < 0.002:
             return
-        self.apps.append((app_key(win32.exe(h), title)))
+        self.apps.append(places.app_id(h, win32.exe(h)))
         self.shots.append((time.monotonic() - self.t0, shot))
         if len(self.shots) > KEPT:
             self.shots = thin(self.shots, KEPT // 2)
